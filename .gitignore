@@ -1,0 +1,52 @@
+# Managed upstream CLI binaries (keep only the Node entrypoint shim)
+bin/*
+!bin/clidock.mjs
+
+# Isolated provider auth homes, sockets, temp downloads & runtime state
+.state/
+
+# Internal collaboration / architecture / scratch Markdown files (local-only)
+IMPLEMENTATION*.md
+PLAN*.md
+PUBLIC_LAUNCH_PLAN*.md
+ROADMAP*.md
+INTERNAL*.md
+NOTES*.md
+DRAFT*.md
+SCRATCH*.md
+
+# AI coding assistant & local agent metadata
+.claude/
+.codex/
+.gemini/
+.agents/
+.cursor/
+.aider*
+CLAUDE.md
+AGENTS.md
+
+# Node / test / release build artifacts
+node_modules/
+coverage/
+.nyc_output/
+*.tgz
+*.tar.gz
+SHA256SUMS
+dist/
+
+# Environment & credentials safety net
+.env
+.env.*
+*.pem
+*.key
+
+# OS & Editor junk
+.DS_Store
+Thumbs.db
+._*
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.log

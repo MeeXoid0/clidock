@@ -1,0 +1,183 @@
+{
+  "capturedAt": "2026-11-25T01:18:56.745Z",
+  "provider": "claude",
+  "binaryVersion": "2.1.331",
+  "rawVersionOutput": "2.1.331 (Claude Code)",
+  "stage1Flags": [
+    "--add-dir",
+    "--agent",
+    "--agents",
+    "--all",
+    "--allow-dangerously-skip-permissions",
+    "--allowed",
+    "--allowed-tools",
+    "--append-system-prompt",
+    "--autocompact",
+    "--ax-screen-reader",
+    "--background",
+    "--bare",
+    "--betas",
+    "--bg",
+    "--brief",
+    "--chrome",
+    "--cloud",
+    "--continue",
+    "--dangerously-skip-permissions",
+    "--debug",
+    "--debug-file",
+    "--desktop",
+    "--disable-slash-commands",
+    "--disallowed",
+    "--disallowed-tools",
+    "--effort",
+    "--environment",
+    "--exclude-dynamic-system-prompt-sections",
+    "--fallback-model",
+    "--file",
+    "--fork-session",
+    "--forward-subagent-text",
+    "--from-pr",
+    "--help",
+    "--ide",
+    "--include-hook-events",
+    "--include-partial-messages",
+    "--input-format",
+    "--json-schema",
+    "--max-budget-usd",
+    "--mcp-config",
+    "--model",
+    "--name",
+    "--no-chrome",
+    "--no-session-persistence",
+    "--output-format",
+    "--permission-mode",
+    "--permission-prompt-tool",
+    "--permission-prompts",
+    "--plugin-dir",
+    "--plugin-url",
+    "--print",
+    "--prompt-suggestions",
+    "--remote-control",
+    "--remote-control-session-name-prefix",
+    "--replay-user-messages",
+    "--restricted",
+    "--resume",
+    "--safe-mode",
+    "--session-id",
+    "--setting-sources",
+    "--settings",
+    "--strict-mcp-config",
+    "--system-prompt",
+    "--system-prompt-snapshot",
+    "--teleport",
+    "--tmux",
+    "--tools",
+    "--verbose",
+    "--version",
+    "--worktree"
+  ],
+  "stage2HiddenFlags": {
+    "--system-prompt-file": {
+      "supported": true,
+      "detail": "Accepted (missing-argument parse verified)"
+    },
+    "--thinking": {
+      "supported": true,
+      "detail": "Accepted (missing-argument parse verified)"
+    },
+    "--max-thinking-tokens": {
+      "supported": true,
+      "detail": "Accepted (missing-argument parse verified)"
+    },
+    "--thinking-display": {
+      "supported": true,
+      "detail": "Accepted (missing-argument parse verified)"
+    },
+    "--max-turns": {
+      "supported": true,
+      "detail": "Accepted (missing-argument parse verified)"
+    },
+    "--resume-session-at": {
+      "supported": true,
+      "detail": "Accepted (missing-argument parse verified)"
+    },
+    "--advisor": {
+      "supported": true,
+      "detail": "Accepted (missing-argument parse verified)"
+    },
+    "--task-budget": {
+      "supported": true,
+      "detail": "Accepted (missing-argument parse verified)"
+    }
+  },
+  "capabilities": {
+    "binary_version_identity": {
+      "status": "ok",
+      "detail": "Verified known binary version 2.1.331"
+    },
+    "first_party_direct_env": {
+      "status": "ok",
+      "detail": "Direct first-party env verified (ANTHROPIC_BASE_URL unset; CLAUDE_CONFIG_DIR=<PROJECT_ROOT>/.state/claude-home)"
+    },
+    "cli_print_stdin": {
+      "status": "ok",
+      "detail": "Non-interactive print + stream-json stdin/stdout (including multimodal content[]) supported"
+    },
+    "stream_partial_sse": {
+      "status": "ok",
+      "detail": "Partial streaming deltas + verbose frame output supported"
+    },
+    "system_prompt_replace": {
+      "status": "ok",
+      "detail": "Inline, snapshot-off, and >8KB file system prompt replacement supported"
+    },
+    "tool_isolation_hard": {
+      "status": "ok",
+      "detail": "Hard built-in tool stripping + selective safe web tools + strict MCP config supported"
+    },
+    "skills_settings_isolation": {
+      "status": "ok",
+      "detail": "Setting sources isolation + slash-command/skill disable + policy-skill env guard supported"
+    },
+    "mcp_tool_bridge": {
+      "status": "ok",
+      "detail": "Strict MCP config (in-memory HTTP & stdio) + max-turns guard supported"
+    },
+    "session_continuity": {
+      "status": "absent",
+      "detail": "Disabled under K1-FAIL stateless fallback mode"
+    },
+    "header_validation_guard": {
+      "status": "ok",
+      "detail": "Pre-send RFC header guard active"
+    },
+    "entrypoint_isolation": {
+      "status": "ok",
+      "detail": "Entrypoint env scrub active"
+    },
+    "beta_protocol_baseline": {
+      "status": "ok",
+      "detail": "Beta env hygiene active"
+    },
+    "thinking_control": {
+      "status": "ok",
+      "detail": "Thinking mode, budget tokens, and display controls supported"
+    },
+    "output_config_control": {
+      "status": "ok",
+      "detail": "Effort and JSON schema output config flags supported"
+    },
+    "advisor_and_budget_control": {
+      "status": "ok",
+      "detail": "Advisor model, task token budget, fallback model, max-budget-usd, and fast-mode controls supported"
+    },
+    "auth_cli_control": {
+      "status": "ok",
+      "detail": "Isolated auth status/login/logout subcommands supported"
+    },
+    "wiggly_dove_optional": {
+      "status": "absent",
+      "detail": "Optional unverified feature (x-claude-code-wiggly-dove); absent by default (Rule R2)"
+    }
+  }
+}

@@ -1,0 +1,32 @@
+#!/usr/bin/env sh
+set -eu
+
+# Resolve symlinks if invoked via a symlink in ~/.local/bin
+SOURCE_PATH="$0"
+while [ -L "$SOURCE_PATH" ]; do
+  LINK_DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE_PATH")" && pwd)
+  TARGET=$(readlink "$SOURCE_PATH")
+  case "$TARGET" in
+    /*) SOURCE_PATH="$TARGET" ;;
+    *) SOURCE_PATH="$LINK_DIR/$TARGET" ;;
+  esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE_PATH")" && pwd)
+
+if [ -n "${CLIDOCK_NODE_BIN:-}" ] && [ -x "${CLIDOCK_NODE_BIN}" ]; then
+  exec "$CLIDOCK_NODE_BIN" "$SCRIPT_DIR/src/main.ts" "$@"
+fi
+
+if command -v node >/dev/null 2>&1; then
+  if node -e 'const [M,m]=process.versions.node.split(".").map(Number);process.exit(M>22||(M===22&&m>=18)?0:1)' 2>/dev/null; then
+    exec node "$SCRIPT_DIR/src/main.ts" "$@"
+  fi
+fi
+
+FALLBACK_NODE="${CLIDOCK_HOME:-$HOME/.clidock}/runtime/node/bin/node"
+if [ -x "$FALLBACK_NODE" ]; then
+  exec "$FALLBACK_NODE" "$SCRIPT_DIR/src/main.ts" "$@"
+fi
+
+echo "error: CliDock requires Node.js >= 22.18.0. Run './install.sh' to bootstrap an isolated runtime automatically." >&2
+exit 1

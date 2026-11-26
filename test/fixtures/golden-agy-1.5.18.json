@@ -1,0 +1,124 @@
+{
+  "capturedAt": "2026-11-26T10:44:27.863Z",
+  "provider": "agy",
+  "binaryVersion": "1.5.18",
+  "rawVersionOutput": "1.5.18",
+  "stage1Flags": [
+    "--add-dir",
+    "--agent",
+    "--app-data-dir",
+    "--app_data_dir",
+    "--cli_dir_name",
+    "--cli_log_file",
+    "--cloud_code_endpoint",
+    "--continue",
+    "--conversation",
+    "--dangerously-skip-permissions",
+    "--disable-slash-commands",
+    "--disable-telemetry",
+    "--disable_telemetry",
+    "--effort",
+    "--gemini-dir",
+    "--gemini_dir",
+    "--help",
+    "--ide-mcp-port",
+    "--ide_mcp_port",
+    "--include-default-customizations",
+    "--input-format",
+    "--is_google3_workspace",
+    "--is_google_internal",
+    "--json-schema",
+    "--log-file",
+    "--login",
+    "--mode",
+    "--model",
+    "--new-project",
+    "--output-format",
+    "--override_user_agent_name",
+    "--print",
+    "--print-timeout",
+    "--process-per-session",
+    "--project",
+    "--prompt",
+    "--prompt-interactive",
+    "--remote-agent",
+    "--remote-control",
+    "--resume",
+    "--sandbox",
+    "--settings",
+    "--stdio",
+    "--use_stubby_auth",
+    "--worker"
+  ],
+  "stage2HiddenFlags": {},
+  "capabilities": {
+    "binary_version_identity": {
+      "status": "ok",
+      "detail": "Verified compatible Antigravity CLI version 1.5.18"
+    },
+    "first_party_direct_env": {
+      "status": "ok",
+      "detail": "Direct Google Antigravity env verified (HOME=<PROJECT_ROOT>/.state/agy-home; AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1; AGY_CLI_DISABLE_AUTO_UPDATE=1)"
+    },
+    "cli_print_stdin": {
+      "status": "ok",
+      "detail": "ACP --stdio JSON-RPC + headless --print stream-json supported"
+    },
+    "stream_partial_sse": {
+      "status": "ok",
+      "detail": "ACP agent_message_chunk & agent_thought_chunk streaming supported"
+    },
+    "system_prompt_replace": {
+      "status": "ok",
+      "detail": "ACP _meta.antigravity.systemPrompt & isolated session prompt supported"
+    },
+    "tool_isolation_hard": {
+      "status": "ok",
+      "detail": "ACP disableBuiltInTools=true + --sandbox + isolated --gemini-dir supported"
+    },
+    "skills_settings_isolation": {
+      "status": "ok",
+      "detail": "--include-default-customizations=false + --disable-slash-commands + --disable-telemetry supported"
+    },
+    "mcp_tool_bridge": {
+      "status": "ok",
+      "detail": "ACP NewSessionParams.mcpServers HTTP MCP tool broker supported"
+    },
+    "session_continuity": {
+      "status": "absent",
+      "detail": "Stateless per-request ACP sessions active"
+    },
+    "header_validation_guard": {
+      "status": "ok",
+      "detail": "RFC header guard active"
+    },
+    "entrypoint_isolation": {
+      "status": "ok",
+      "detail": "Antigravity gateway & LS env scrub active"
+    },
+    "beta_protocol_baseline": {
+      "status": "ok",
+      "detail": "ACP v1 JSON-RPC + stream-json active"
+    },
+    "thinking_control": {
+      "status": "ok",
+      "detail": "Effort (low|medium|high|xhigh|max) & live thought chunks supported"
+    },
+    "output_config_control": {
+      "status": "ok",
+      "detail": "--json-schema structured output & --effort supported"
+    },
+    "advisor_and_budget_control": {
+      "status": "ok",
+      "detail": "Orchestrator & reasoning effort supported"
+    },
+    "auth_cli_control": {
+      "status": "ok",
+      "detail": "Isolated agy acp --login, authenticate RPC, and file-based token storage supported"
+    },
+    "wiggly_dove_optional": {
+      "status": "absent",
+      "detail": "Not applicable to Antigravity provider"
+    }
+  }
+}

@@ -1,0 +1,104 @@
+{
+  "capturedAt": "2026-11-26T10:44:18.831Z",
+  "provider": "codex",
+  "binaryVersion": "0.172.0",
+  "rawVersionOutput": "codex-cli 0.172.0",
+  "stage1Flags": [
+    "--add-dir",
+    "--approve-for-me",
+    "--ask-for-approval",
+    "--cd",
+    "--config",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust",
+    "--disable",
+    "--enable",
+    "--help",
+    "--image",
+    "--last",
+    "--local-provider",
+    "--model",
+    "--no-alt-screen",
+    "--no-daemon",
+    "--oss",
+    "--profile",
+    "--remote",
+    "--remote-auth-token-env",
+    "--sandbox",
+    "--search",
+    "--strict-config",
+    "--version",
+    "--worktree"
+  ],
+  "stage2HiddenFlags": {},
+  "capabilities": {
+    "binary_version_identity": {
+      "status": "ok",
+      "detail": "Verified compatible Codex version 0.172.0"
+    },
+    "first_party_direct_env": {
+      "status": "ok",
+      "detail": "Direct OpenAI transport verified (CODEX_HOME=<PROJECT_ROOT>/.state/codex-home; file auth store enforced)"
+    },
+    "cli_print_stdin": {
+      "status": "ok",
+      "detail": "codex app-server stdio JSON-RPC v2 verified"
+    },
+    "stream_partial_sse": {
+      "status": "ok",
+      "detail": "Streaming agentMessage & reasoning deltas verified"
+    },
+    "system_prompt_replace": {
+      "status": "ok",
+      "detail": "baseInstructions & developerInstructions override verified"
+    },
+    "tool_isolation_hard": {
+      "status": "ok",
+      "detail": "Strict config verified: shell_tool=false, unified_exec=false, apps=false, web_search=disabled"
+    },
+    "skills_settings_isolation": {
+      "status": "ok",
+      "detail": "File auth store + isolated CODEX_HOME + analytics=false verified"
+    },
+    "mcp_tool_bridge": {
+      "status": "ok",
+      "detail": "Native DynamicToolSpec & item/tool/call interception supported"
+    },
+    "session_continuity": {
+      "status": "absent",
+      "detail": "Ephemeral stateless threads active"
+    },
+    "header_validation_guard": {
+      "status": "ok",
+      "detail": "RFC header guard active"
+    },
+    "entrypoint_isolation": {
+      "status": "ok",
+      "detail": "Originator & OpenAI env scrub active"
+    },
+    "beta_protocol_baseline": {
+      "status": "ok",
+      "detail": "JSON-RPC v2 app-server protocol active"
+    },
+    "thinking_control": {
+      "status": "ok",
+      "detail": "Reasoning effort (minimal..ultra) & summary streaming supported"
+    },
+    "output_config_control": {
+      "status": "ok",
+      "detail": "TurnStartParams.outputSchema JSON Schema & serviceTier supported"
+    },
+    "advisor_and_budget_control": {
+      "status": "ok",
+      "detail": "Priority serviceTier & reasoning effort supported"
+    },
+    "auth_cli_control": {
+      "status": "ok",
+      "detail": "Isolated ChatGPT browser OAuth, device-code auth, and API-key login supported"
+    },
+    "wiggly_dove_optional": {
+      "status": "absent",
+      "detail": "Not applicable to Codex provider"
+    }
+  }
+}

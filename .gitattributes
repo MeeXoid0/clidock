@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.mjs text eol=lf
+*.ts text eol=lf
+clidock text eol=lf
+
+.github export-ignore
+.gitignore export-ignore
+.gitattributes export-ignore

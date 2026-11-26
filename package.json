@@ -1,0 +1,81 @@
+{
+  "name": "clidock",
+  "version": "0.1.0",
+  "description": "Standalone, zero-dependency multi-provider CLI dock (Claude Code, OpenAI Codex, Google Antigravity) with interactive TUI, live quota & token monitoring, and isolated Anthropic & OpenAI loopback HTTP APIs.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "bin": {
+    "clidock": "./bin/clidock.mjs"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MeeXoid0/clidock.git"
+  },
+  "homepage": "https://github.com/MeeXoid0/clidock#readme",
+  "bugs": {
+    "url": "https://github.com/MeeXoid0/clidock/issues"
+  },
+  "keywords": [
+    "clidock",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "openai-api",
+    "anthropic-api",
+    "llm-gateway",
+    "ai-cli",
+    "tui",
+    "mcp"
+  ],
+  "scripts": {
+    "claude": "node src/main.ts claude",
+    "codex": "node src/main.ts codex",
+    "agy": "node src/main.ts agy",
+    "all": "node src/main.ts all",
+    "monitor": "node src/main.ts monitor",
+    "usage": "node src/main.ts usage",
+    "start": "node src/main.ts",
+    "start:compat": "CLIDOCK_PROFILE=compat node src/main.ts",
+    "start:claude": "node src/main.ts claude",
+    "start:codex": "node src/main.ts codex",
+    "start:agy": "node src/main.ts agy",
+    "start:all": "node src/main.ts all",
+    "auth:status": "node src/main.ts auth status --provider all",
+    "auth:login": "node src/main.ts auth login --provider claude",
+    "auth:login:claude": "node src/main.ts auth login --provider claude",
+    "auth:login:codex": "node src/main.ts auth login --provider codex",
+    "auth:login:codex:device": "node src/main.ts auth login --provider codex --device-auth",
+    "auth:login:agy": "node src/main.ts auth login --provider agy",
+    "auth:logout": "node src/main.ts auth logout --provider claude",
+    "auth:logout:claude": "node src/main.ts auth logout --provider claude",
+    "auth:logout:codex": "node src/main.ts auth logout --provider codex",
+    "auth:logout:agy": "node src/main.ts auth logout --provider agy",
+    "binaries:check": "node scripts/fetch-binaries.ts --check",
+    "binaries:latest": "node scripts/fetch-binaries.ts",
+    "binaries:rollback": "node scripts/fetch-binaries.ts --rollback",
+    "self-update": "node scripts/self-update.ts",
+    "release": "node scripts/release.ts",
+    "pin:claude": "bash scripts/pin-claude.sh",
+    "k1": "node scripts/k1-kill-test.ts",
+    "test": "npm run test:unit",
+    "test:unit": "node --test --test-concurrency=12 test/unit/*.test.ts",
+    "test:conformance": "node --test --test-concurrency=1 test/conformance/*.test.ts",
+    "test:e2e": "node --test --test-concurrency=1 test/conformance/multi_port_e2e.test.ts",
+    "verify:upgrade": "node scripts/verify-upgrade.ts"
+  }
+}

@@ -1,0 +1,153 @@
+{
+  "capturedAt": "2026-11-24T19:25:00.978Z",
+  "binaryVersion": "2.1.331",
+  "rawVersionOutput": "2.1.331 (Claude Code)",
+  "settledK1Verdict": "K1-FAIL",
+  "mcpToolPrefix": "mcp__c__",
+  "stage1Flags": [
+    "--add-dir",
+    "--agent",
+    "--agents",
+    "--all",
+    "--allow-dangerously-skip-permissions",
+    "--allowed",
+    "--allowed-tools",
+    "--append-system-prompt",
+    "--autocompact",
+    "--ax-screen-reader",
+    "--background",
+    "--bare",
+    "--betas",
+    "--bg",
+    "--brief",
+    "--chrome",
+    "--cloud",
+    "--continue",
+    "--dangerously-skip-permissions",
+    "--debug",
+    "--debug-file",
+    "--desktop",
+    "--disable-slash-commands",
+    "--disallowed",
+    "--disallowed-tools",
+    "--effort",
+    "--environment",
+    "--exclude-dynamic-system-prompt-sections",
+    "--fallback-model",
+    "--file",
+    "--fork-session",
+    "--forward-subagent-text",
+    "--from-pr",
+    "--help",
+    "--ide",
+    "--include-hook-events",
+    "--include-partial-messages",
+    "--input-format",
+    "--json-schema",
+    "--max-budget-usd",
+    "--mcp-config",
+    "--model",
+    "--name",
+    "--no-chrome",
+    "--no-session-persistence",
+    "--output-format",
+    "--permission-mode",
+    "--permission-prompt-tool",
+    "--permission-prompts",
+    "--plugin-dir",
+    "--plugin-url",
+    "--print",
+    "--prompt-suggestions",
+    "--remote-control",
+    "--remote-control-session-name-prefix",
+    "--replay-user-messages",
+    "--restricted",
+    "--resume",
+    "--safe-mode",
+    "--session-id",
+    "--setting-sources",
+    "--settings",
+    "--strict-mcp-config",
+    "--system-prompt",
+    "--system-prompt-snapshot",
+    "--teleport",
+    "--tmux",
+    "--tools",
+    "--verbose",
+    "--version",
+    "--worktree"
+  ],
+  "stage2HiddenFlags": {
+    "--system-prompt-file": {
+      "supported": true
+    },
+    "--thinking": {
+      "supported": true
+    },
+    "--max-thinking-tokens": {
+      "supported": true
+    },
+    "--thinking-display": {
+      "supported": true
+    },
+    "--max-turns": {
+      "supported": true
+    },
+    "--resume-session-at": {
+      "supported": true
+    },
+    "--advisor": {
+      "supported": true
+    },
+    "--task-budget": {
+      "supported": true
+    }
+  },
+  "initSchemaKeys": [
+    "additional_directories",
+    "agents",
+    "analytics_disabled",
+    "apiKeySource",
+    "capabilities",
+    "claude_code_version",
+    "cwd",
+    "fast_mode_disabled_reason",
+    "fast_mode_state",
+    "mcp_servers",
+    "memory_paths",
+    "messaging_socket_path",
+    "model",
+    "original_cwd",
+    "output_style",
+    "per_turn_effort_active",
+    "permissionMode",
+    "plugins",
+    "product_feedback_disabled",
+    "sandbox_enabled",
+    "served_by_anthropic",
+    "session_id",
+    "skills",
+    "slash_commands",
+    "subtype",
+    "tools",
+    "type",
+    "ultrathink_available",
+    "ultrathink_typed_raises",
+    "uuid",
+    "view_mode"
+  ],
+  "initBuiltinPluginNames": [
+    "cc-plugin-agents-md",
+    "cc-plugin-plugin-authoring",
+    "cc-plugin-privacy",
+    "cc-plugin-telemetry"
+  ],
+  "observedStreamEventTypes": [
+    "content_block_delta",
+    "content_block_start",
+    "content_block_stop",
+    "message_delta",
+    "message_start",
+    "message_stop"
+  ]
+}

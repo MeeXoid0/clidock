@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18.0"
+      - name: Ensure git tag matches package.json version
+        run: |
+          PKG_VER="v$(node -p 'require("./package.json").version')"
+          if [[ "$PKG_VER" != "${GITHUB_REF_NAME}" ]]; then
+            echo "error: tag ${GITHUB_REF_NAME} does not match package.json (${PKG_VER})" >&2
+            exit 1
+          fi
+      - name: Run unit & quarantine suite
+        run: npm run test:unit
+
+  publish:
+    name: Build Tarball, Checksums & GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18.0"
+
+      - name: Stamp repository slug into release install.sh & build verified bundle
+        run: |
+          sed -i.bak 's|CLIDOCK_REPO="${CLIDOCK_REPO:-MeeXoid0/clidock}"|CLIDOCK_REPO="${CLIDOCK_REPO:-'"${GITHUB_REPOSITORY}"'}"|g' install.sh
+          rm -f install.sh.bak
+          node scripts/release.ts --pack "${GITHUB_REF_NAME}" --out-dir dist
+          cp install.sh dist/install.sh
+          chmod 0755 dist/install.sh
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PRERELEASE_FLAG=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/clidock-${GITHUB_REF_NAME}.tar.gz" \
+            "dist/SHA256SUMS" \
+            "dist/install.sh" \
+            --title "CliDock ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            "${PRERELEASE_FLAG[@]}"

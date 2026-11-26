@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit, Quarantine & Installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.18.0"
+
+      - name: Verify zero runtime dependencies & CLI version
+        run: |
+          node src/main.ts --version
+          node src/main.ts --help
+
+      - name: Run unit, protocol & provider quarantine suite
+        run: npm run test:unit
+
+      - name: Verify release packaging dry-run
+        run: npm run release -- patch --dry-run
+
+      - name: Test local-clone install.sh in isolated temp directories
+        run: |
+          TMP_BIN="$(mktemp -d)"
+          TMP_HOME="$(mktemp -d)"
+          ./install.sh --local --providers none --bin-dir "$TMP_BIN" --install-dir "$TMP_HOME" --no-modify-path
+          "$TMP_BIN/clidock" --version
+          rm -rf "$TMP_BIN" "$TMP_HOME"

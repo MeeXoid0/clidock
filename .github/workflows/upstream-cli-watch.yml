@@ -1,0 +1,32 @@
+name: Upstream CLI Compatibility Watch
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-upstream-binaries:
+    name: Fetch & Audit Latest CLIs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18.0"
+
+      - name: Install latest upstream claude, codex & agy binaries via install.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TMP_BIN="$(mktemp -d)"
+          ./install.sh --local --providers all --bin-dir "$TMP_BIN" --no-modify-path
+          "$TMP_BIN/clidock" update --check
