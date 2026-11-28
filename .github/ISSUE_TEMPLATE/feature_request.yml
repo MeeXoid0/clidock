@@ -1,0 +1,21 @@
+name: Feature / Provider Request
+description: Propose a new capability, upstream CLI integration, protocol flag, or TUI enhancement
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or client integration would this unlock?
+      placeholder: "e.g. Support native Windows installation, or add routing fallback when a provider hits 429 quota..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work from the CLI, TUI, or HTTP API (`/v1/...`)?
+    validations:
+      required: true

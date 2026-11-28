@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a bug in CliDock, an upstream CLI binary adapter, protocol translation, or the TUI
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! **Never paste real OAuth tokens, cookies, or private credentials** — `clidock status` output is safe to share (mask your email if desired).
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Architecture
+      options:
+        - macOS (Apple Silicon arm64)
+        - macOS (Intel x64)
+        - Linux (x64)
+        - Linux (arm64)
+        - Windows WSL2 (Ubuntu / Linux)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_mode
+    attributes:
+      label: How did you install CliDock?
+      options:
+        - "One-line installer (curl -fsSL .../install.sh | bash)"
+        - "Git clone + ./install.sh"
+        - "Direct node src/main.ts"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: providers
+    attributes:
+      label: Affected Provider(s)
+      options:
+        - label: Claude Code (`claude` · `:4141`)
+        - label: OpenAI Codex (`codex` · `:4142`)
+        - label: Google Antigravity (`agy` · `:4143`)
+        - label: Unified Gateway (`:4140`) / TUI / Installer
+
+  - type: input
+    id: versions
+    attributes:
+      label: CliDock & Upstream Binary Versions
+      description: Output of `clidock --version` and `clidock update --check`
+      placeholder: "clidock 0.1.0 | claude 2.1.332 | codex 0.172.0 | agy 1.5.18"
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: Client Application or SDK (if applicable)
+      placeholder: "e.g. Cherry Studio, Cline, Roo Code, Cursor, @anthropic-ai/sdk, openai Python SDK, curl"
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce & Expected vs. Actual Behavior
+      description: Minimal steps, endpoint (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`), and error output.
+    validations:
+      required: true

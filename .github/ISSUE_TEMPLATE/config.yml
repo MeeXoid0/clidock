@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Setup & Client Configuration Questions (GitHub Discussions)
+    url: https://github.com/MeeXoid0/clidock/discussions
+    about: Ask questions about connecting Cherry Studio, Cline, Roo Code, Cursor, Open WebUI, or SDKs to CliDock.
+  - name: Security Advisories (Private Reporting)
+    url: https://github.com/MeeXoid0/clidock/security/advisories/new
+    about: Report credential isolation, localhost binding, or security vulnerabilities privately.

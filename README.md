@@ -15,6 +15,10 @@ CliDock docks official **Anthropic Claude Code (`claude`)**, **OpenAI Codex (`co
 
 Connect Cherry Studio, Cline, Roo Code, Cursor, Continue, Zed, Open WebUI, `@anthropic-ai/sdk`, or the `openai` SDK — or build a native **`CliDock` Provider Profile** in your own app using [`CLIDOCK_PROVIDER_PROFILE_GUIDE.md`](./CLIDOCK_PROVIDER_PROFILE_GUIDE.md).
 
+<p align="center">
+  <img src="./docs/assets/clidock-demo.gif" alt="CliDock Interactive Terminal UI — Multi-provider routing, live subscription quotas, and request inspection" width="880" />
+</p>
+
 ---
 
 ## Installation (macOS & Linux)
@@ -118,6 +122,8 @@ clidock uninstall                     # Remove CliDock (keeps ~/.clidock/state u
 ---
 
 ## Connecting Apps & SDKs
+
+See **[`docs/CLIENTS.md`](./docs/CLIENTS.md)** for copy-paste configurations for **Cherry Studio**, **Cline**, **Roo Code**, **Continue**, **Open WebUI**, **Zed**, **`@anthropic-ai/sdk`**, and the **`openai` Python/TypeScript SDKs**.
 
 1. **Drop-in OpenAI / Anthropic Compatible Apps (Cherry Studio, Cline, Roo Code, Cursor, Continue, SDKs):**
    - **Unified Gateway Base URL:** `http://127.0.0.1:4140` *(or `:4141` Claude, `:4142` Codex, `:4143` Antigravity; `/v1` suffix also works automatically)*
