@@ -16,8 +16,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Expanded Setup, Binary Install, Login & Uninstall Documentation:** Updated `README.md` and `README.zh-CN.md` with clear instructions covering global vs local install setup, automatic & manual provider binary installation, isolated login/logout, self-update, and full uninstall (`clidock uninstall` / `--purge-state`).
 
 ### Fixed
+- **Fixed global installer silently skipping binary downloads through `~/.clidock/current` symlink/junction:** Updated the direct-entrypoint guard in `scripts/fetch-binaries.ts` and `scripts/release.ts` to compare `fs.realpathSync(...)` paths, and added post-download binary-existence verification in `install.sh` and `install.ps1` so global installs never report success when a selected binary is missing.
 - **Prevented unhandled `ENOENT` crash on missing-binary login:** Added upfront binary existence checks and `child.on("error")` handlers to `startAuthLogin()` in `src/providers/agy/backend.ts`, `src/providers/codex/backend.ts`, and `src/auth_controller.ts`, plus clean TUI error handling so missing binaries never crash Node.
-- **Updated Windows Git Bash hint in `install.sh`:** Directed MINGW/MSYS/Cygwin shells directly to the native PowerShell `install.ps1` one-liner.
+- **Updated Windows Git Bash hint in `install.sh` & `clidock doctor` install hint:** Directed MINGW/MSYS/Cygwin shells directly to the native PowerShell `install.ps1` one-liner and updated `clidock doctor` missing-binary hints to recommend `clidock install <provider>`.
 
 ---
 

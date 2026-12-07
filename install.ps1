@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   CliDock Native Windows Installer (Zero Administrator privileges required).
@@ -318,16 +318,27 @@ if ($isLocalRepo) {
 Write-Info "Step 3/5 · Selecting upstream CLI binaries"
 $selectedProviders = if ($Providers) { $Providers.Trim().ToLowerInvariant() } elseif ($Yes) { "all" } else { "all" }
 if ($selectedProviders -eq "none" -or $selectedProviders -eq "skip") {
-  Write-Ok "Skipped upstream binary download (run 'clidock update' anytime)."
+  Write-Ok "Skipped upstream binary download (run 'clidock install' anytime)."
 } else {
   $env:CLIDOCK_HOME = $installHome
   $env:CLIDOCK_BIN_DIR = $targetBinDir
   $env:CLIDOCK_STATE_DIR = $stateRoot
   & $nodeExe (Join-Path $appRoot "scripts\fetch-binaries.ts") --provider $selectedProviders
   if ($LASTEXITCODE -ne 0) {
-    Write-WarnMsg "Some upstream binaries could not be downloaded automatically. Run 'clidock update' later to retry."
+    Write-WarnMsg "Some upstream binaries could not be downloaded automatically. Run 'clidock install' later to retry."
   } else {
-    Write-Ok "Upstream CLI binaries installed & verified in $targetBinDir"
+    $expectedBins = if ($selectedProviders -eq "all") { @("claude", "codex", "agy") } else { $selectedProviders -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } }
+    $missingBins = @()
+    foreach ($b in $expectedBins) {
+      if (-not (Test-Path -LiteralPath (Join-Path $targetBinDir "$b.exe"))) {
+        $missingBins += $b
+      }
+    }
+    if ($missingBins.Count -gt 0) {
+      Write-WarnMsg "Some selected provider binaries were not found in $targetBinDir ($($missingBins -join ', ')). Run 'clidock install' to retry."
+    } else {
+      Write-Ok "Upstream CLI binaries installed & verified in $targetBinDir"
+    }
   }
 }
 

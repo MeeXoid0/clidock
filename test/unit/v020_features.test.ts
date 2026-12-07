@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   computeLoginExpiryInfo,
   decodeJwtExpIso,
@@ -847,6 +849,47 @@ describe("v0.2.0 Core Fixes, Optimizations, Failover, Warm Pool, Config, Daemon 
         }
       }
     } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  it("executes fetch-binaries.ts and release.ts entrypoints cleanly when invoked through a symlink or Windows junction", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "clidock-symlink-entry-"));
+    const linkPath = path.join(tmpRoot, "current");
+    const outDir = path.join(tmpRoot, "out");
+    try {
+      fs.symlinkSync(repoRoot, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+      // Invoking fetch-binaries.ts through symlink must actually enter runCli() (not silently exit 0)
+      const fetchRes = spawnSync(
+        process.execPath,
+        [path.join(linkPath, "scripts", "fetch-binaries.ts"), "--provider", "bogus_symlink_check"],
+        { encoding: "utf8" },
+      );
+      assert.equal(fetchRes.status, 1, `Expected fetch-binaries.ts via symlink to run CLI and fail on invalid provider, got status=${fetchRes.status}`);
+      assert.match(fetchRes.stderr ?? "", /Unknown provider 'bogus_symlink_check'/);
+
+      // Invoking release.ts --pack through symlink must actually enter main() and create tarball
+      const packRes = spawnSync(
+        process.execPath,
+        [path.join(linkPath, "scripts", "release.ts"), "--pack", "v0.2.1", "--out-dir", outDir],
+        { encoding: "utf8" },
+      );
+      assert.equal(packRes.status, 0, `release.ts via symlink failed: ${packRes.stderr}`);
+      assert.ok(fs.existsSync(path.join(outDir, "clidock-v0.2.1.tar.gz")));
+      assert.ok(fs.existsSync(path.join(outDir, "SHA256SUMS")));
+    } finally {
+      // Unlink symlink/junction safely before removing tmpRoot
+      try {
+        fs.unlinkSync(linkPath);
+      } catch {
+        try {
+          fs.rmdirSync(linkPath);
+        } catch {
+          // ignore
+        }
+      }
       fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });

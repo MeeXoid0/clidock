@@ -551,7 +551,7 @@ prompt_cli_selection() {
   fi
 
   if [[ "$SELECTED_PROVIDERS" == "none" ]]; then
-    ok "Skipped upstream binary download (run 'clidock update' anytime to fetch claude, codex, or agy)."
+    ok "Skipped upstream binary download (run 'clidock install' anytime to fetch claude, codex, or agy)."
     return 0
   fi
 
@@ -562,6 +562,23 @@ prompt_cli_selection() {
     CLIDOCK_BIN_DIR="$ACTIVE_BIN_DIR" CLIDOCK_STATE_DIR="$ACTIVE_STATE_DIR" \
       "$NODE_BIN" "$APP_ROOT/scripts/fetch-binaries.ts" --provider "$SELECTED_PROVIDERS"
   fi
+
+  local expected_list="$SELECTED_PROVIDERS"
+  [[ "$expected_list" == "all" ]] && expected_list="claude,codex,agy"
+  local -a expected_bins=()
+  local missing_bins=()
+  IFS=',' read -r -a expected_bins <<< "$expected_list"
+  local b
+  for b in "${expected_bins[@]}"; do
+    [[ -n "$b" ]] || continue
+    if [[ ! -x "$ACTIVE_BIN_DIR/$b" ]]; then
+      missing_bins+=("$b")
+    fi
+  done
+  if [[ "${#missing_bins[@]}" -gt 0 ]]; then
+    die "Expected provider binaries were not installed into ${ACTIVE_BIN_DIR}: ${missing_bins[*]}. Run 'clidock install ${SELECTED_PROVIDERS}' to retry."
+  fi
+
   ok "Upstream CLI binaries installed & cryptographically verified in ${ACTIVE_BIN_DIR}"
 }
 

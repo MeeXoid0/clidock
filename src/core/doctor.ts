@@ -210,7 +210,7 @@ export async function runDoctorDiagnostics(opts: DoctorRunOptions): Promise<Doct
         label: `Binary (${prov.id})`,
         status: "warn",
         detail: `Not installed at ${prov.binaryPath}`,
-        hint: `Run \`clidock update --provider ${prov.id}\` to download the verified upstream CLI.`,
+        hint: `Run \`clidock install ${prov.id}\` to download the verified upstream CLI.`,
       });
       continue;
     }

@@ -195,6 +195,16 @@ function main(): void {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isDirectEntrypoint(importMetaUrl: string): boolean {
+  if (!process.argv[1]) return false;
+  const modulePath = fileURLToPath(importMetaUrl);
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(modulePath);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(modulePath);
+  }
+}
+
+if (isDirectEntrypoint(import.meta.url)) {
   main();
 }
