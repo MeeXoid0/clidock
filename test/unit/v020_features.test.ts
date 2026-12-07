@@ -615,7 +615,7 @@ describe("v0.2.0 Core Fixes, Optimizations, Failover, Warm Pool, Config, Daemon 
       assert.ok(receivedSseEvents.join("").includes("event: log_complete"));
     } finally {
       await dock.close();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -740,7 +740,7 @@ describe("v0.2.0 Core Fixes, Optimizations, Failover, Warm Pool, Config, Daemon 
       assert.ok(renderedDoc.includes("expires in 3d"));
     } finally {
       await multi.closeAll();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 

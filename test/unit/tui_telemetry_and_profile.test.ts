@@ -555,7 +555,7 @@ describe("Simulated End-User Workflows: Profile Discovery, Dynamic Quotas, Multi
       assert.match(cancelledRes.output, /Cancelled/);
     } finally {
       await multi.closeAll();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -927,7 +927,7 @@ rl.on("line", (line) => {
       assert.equal(warnOkJson.choices[0].message.content, "⚠ Beware of dividing by zero.");
     } finally {
       await multi.closeAll();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

@@ -134,7 +134,16 @@ function main(): void {
   }
 
   console.log(`[release] Running unit & quarantine test suite before bumping ${currentVersion} -> ${nextVersion}...`);
-  execFileSync("npm", ["run", "test:unit"], { cwd: PROJECT_ROOT, stdio: "inherit" });
+  const unitDir = path.join(PROJECT_ROOT, "test", "unit");
+  const unitFiles = fs
+    .readdirSync(unitDir)
+    .filter((f) => f.endsWith(".test.ts"))
+    .sort()
+    .map((f) => path.join(unitDir, f));
+  execFileSync(process.execPath, ["--test", "--test-concurrency=12", ...unitFiles], {
+    cwd: PROJECT_ROOT,
+    stdio: "inherit",
+  });
 
   pkg.version = nextVersion;
   fs.writeFileSync(PKG_PATH, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");

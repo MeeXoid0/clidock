@@ -978,6 +978,9 @@ export class ClaudeProviderEngine {
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
         });
+        child.stdin.on("error", () => {
+          // Ignore EPIPE / ERR_STREAM_WRITE_AFTER_END when child exits early
+        });
 
         const timer = setTimeout(() => {
           try {
@@ -992,6 +995,7 @@ export class ClaudeProviderEngine {
         const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
         let gotUsage = false;
         let gotModels = false;
+        let endedStdin = false;
 
         rl.on("line", (rawLine) => {
           const trimmed = rawLine.trim();
@@ -1040,9 +1044,14 @@ export class ClaudeProviderEngine {
               this.events.emitEvent("rate_limit", { provider: "claude", quota: this.latestQuota });
             }
 
-            if (gotUsage && gotModels) {
+            if (gotUsage && gotModels && !endedStdin) {
+              endedStdin = true;
               try {
-                child.stdin.end(`${JSON.stringify({ type: "control_request", request_id: "clidock_end", request: { subtype: "end_session" } })}\n`);
+                if (!child.stdin.writableEnded && !child.stdin.destroyed) {
+                  child.stdin.end(
+                    `${JSON.stringify({ type: "control_request", request_id: "clidock_end", request: { subtype: "end_session" } })}\n`,
+                  );
+                }
               } catch {
                 // ignore
               }
@@ -2131,7 +2140,9 @@ export class ClaudeProviderEngine {
       this.gcTimer = null;
     }
     this.warmGate.rejectQueued("Claude engine closing");
-    this.warmPool?.clearAll();
+    if (this.warmPool) {
+      await this.warmPool.close(3000);
+    }
     await this.runner.drainAll(3000);
     await this.mcpBroker.close();
   }

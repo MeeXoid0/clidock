@@ -74,6 +74,7 @@ export class PersistentClaudeWorker {
   private disposed: boolean = false;
   private exitCode: number | null = null;
   private exitSignal: NodeJS.Signals | null = null;
+  private readonly exitWaiters: Array<() => void> = [];
 
   constructor(opts: SpawnWarmClaudeWorkerOptions & { killEscalationMs: number }) {
     this.id = `cwarm_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -110,6 +111,7 @@ export class PersistentClaudeWorker {
       this.poisoned = true;
       this.settleActiveTurn({ code: 1, signal: null, timedOut: false, aborted: false });
       this.cleanupResources();
+      this.resolveExitWaiters();
     });
 
     this.child.once("close", (code, signal) => {
@@ -118,6 +120,30 @@ export class PersistentClaudeWorker {
       this.exitSignal = signal;
       this.settleActiveTurn({ code, signal, timedOut: false, aborted: false });
       this.cleanupResources();
+      this.resolveExitWaiters();
+    });
+  }
+
+  private resolveExitWaiters(): void {
+    while (this.exitWaiters.length > 0) {
+      const fn = this.exitWaiters.shift();
+      fn?.();
+    }
+  }
+
+  public waitForExit(timeoutMs: number = 2500): Promise<void> {
+    if (this.exited) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      timer.unref();
+      this.exitWaiters.push(finish);
     });
   }
 
@@ -292,7 +318,7 @@ export class PersistentClaudeWorker {
     this.disposed = true;
     this.poisoned = true;
     try {
-      if (!this.child.stdin.destroyed) this.child.stdin.end();
+      if (!this.child.stdin.writableEnded && !this.child.stdin.destroyed) this.child.stdin.end();
     } catch {
       // ignore
     }
@@ -316,6 +342,7 @@ export class ClaudeWarmWorkerPool {
   private readonly pool: WarmSessionPool<PersistentClaudeWorker>;
   private readonly killEscalationMs: number;
   private readonly checkedOut: Set<PersistentClaudeWorker> = new Set();
+  private readonly trackedWorkers: Set<PersistentClaudeWorker> = new Set();
 
   constructor(config: ClaudeWarmWorkerPoolConfig = {}) {
     this.pool = new WarmSessionPool<PersistentClaudeWorker>({
@@ -351,6 +378,10 @@ export class ClaudeWarmWorkerPool {
       killEscalationMs: this.killEscalationMs,
     });
     this.checkedOut.add(worker);
+    this.trackedWorkers.add(worker);
+    void worker.waitForExit(0x7fffffff).then(() => {
+      this.trackedWorkers.delete(worker);
+    });
     return worker;
   }
 
@@ -393,5 +424,18 @@ export class ClaudeWarmWorkerPool {
       this.checkedOut.delete(w);
       w.dispose();
     }
+  }
+
+  /**
+   * Disposes all pooled and active workers and waits for child processes to actually exit
+   * (critical on Windows so `cwd` / `workdir` directory locks are released before close returns).
+   */
+  public async close(timeoutMs: number = 2500): Promise<void> {
+    const workers = [...this.trackedWorkers];
+    this.clearAll();
+    for (const w of workers) {
+      w.dispose();
+    }
+    await Promise.all(workers.map((w) => w.waitForExit(timeoutMs)));
   }
 }

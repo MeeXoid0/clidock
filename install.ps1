@@ -50,7 +50,7 @@ function Fail-Install([string]$Msg) { throw "CliDock installer error: $Msg" }
 function Test-NodeVersion([string]$NodeExe) {
   if (-not $NodeExe -or -not (Test-Path -LiteralPath $NodeExe)) { return $false }
   try {
-    $raw = (& $NodeExe -v 2>$null).Trim()
+    $raw = ((& $NodeExe -v 2>$null) -join "").Trim()
     if ($raw -match '^v(\d+)\.(\d+)\.(\d+)') {
       $maj = [int]$Matches[1]
       $min = [int]$Matches[2]
@@ -333,7 +333,7 @@ if ($selectedProviders -eq "none" -or $selectedProviders -eq "skip") {
 
 Write-Info "Step 4/5 · Verifying installed CliDock command"
 $cmdShimPath = Join-Path $targetBinDir "clidock.cmd"
-$verOut = (& cmd.exe /c "`"$cmdShimPath`" --version").Trim()
+$verOut = ((& $cmdShimPath --version) -join "`n").Trim()
 if (-not $verOut) { Fail-Install "Failed executing $cmdShimPath --version." }
 Write-Ok "Verified $verOut ($cmdShimPath)"
 
