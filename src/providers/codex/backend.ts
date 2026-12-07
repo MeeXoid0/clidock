@@ -732,6 +732,17 @@ export class CodexDockEngine implements CliDockServerEngine {
 
   public startAuthLogin(options: AuthLoginOptions & { deviceAuth?: boolean } = {}): AuthLoginHandle {
     this.ensureDirs();
+    if (!fs.existsSync(this.binaryPath)) {
+      const msg = `OpenAI Codex CLI binary is not installed at ${this.binaryPath}. Run 'clidock install codex' (or '/install codex') to download it.`;
+      return {
+        pid: undefined,
+        authUrlPromise: Promise.resolve(null),
+        submitCode: () => false,
+        waitForCompletion: () => Promise.reject(new Error(msg)),
+        cancel: () => {},
+      };
+    }
+
     const interactive = options.interactive === true;
     const timeoutMs = options.timeoutMs ?? 5 * 60 * 1000;
 
@@ -815,6 +826,17 @@ export class CodexDockEngine implements CliDockServerEngine {
     }
 
     // Interactive CLI login (`./bin/codex login` or `--device-auth`)
+    if (!fs.existsSync(this.binaryPath)) {
+      const msg = `OpenAI Codex CLI binary is not installed at ${this.binaryPath}. Run 'clidock install codex' (or '/install codex') to download it.`;
+      return {
+        pid: undefined,
+        authUrlPromise: Promise.resolve(null),
+        submitCode: () => false,
+        waitForCompletion: () => Promise.reject(new Error(msg)),
+        cancel: () => {},
+      };
+    }
+
     const env = buildCodexChildEnv({
       configDir: this.configDir,
       tmpDir: this.tmpDir,
@@ -862,17 +884,46 @@ export class CodexDockEngine implements CliDockServerEngine {
     });
 
     const completionPromise = new Promise<AuthLoginCompletion>((resolve, reject) => {
+      let settled = false;
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         try {
           child.kill("SIGTERM");
         } catch {
           // ignore
         }
+        if (!urlResolved) {
+          urlResolved = true;
+          resolveUrl(detectedUrl);
+        }
         reject(new Error(`Codex CLI login timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref();
 
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!urlResolved) {
+          urlResolved = true;
+          resolveUrl(detectedUrl);
+        }
+        const code = (err as { code?: string }).code;
+        if (code === "ENOENT") {
+          reject(
+            new Error(
+              `OpenAI Codex CLI binary is not installed at ${this.binaryPath}. Run 'clidock install codex' (or '/install codex') to download it.`,
+            ),
+          );
+          return;
+        }
+        reject(err);
+      });
+
       child.on("close", async (code) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         if (!urlResolved) {
           urlResolved = true;

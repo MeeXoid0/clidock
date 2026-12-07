@@ -220,3 +220,62 @@ export function formatPortInUseGuidance(opts: {
     `  • Or persist custom ports in config.json:  ${cmd} config init`,
   ].join("\n");
 }
+
+/**
+ * Normalizes positional provider arguments for `clidock install [claude|codex|agy|all]`
+ * and `clidock update [claude|codex|agy|all] [--check|--rollback]` into arguments
+ * accepted by `scripts/fetch-binaries.ts`.
+ */
+export function buildFetchBinariesCliArgs(subArgs: readonly string[]): {
+  args: string[];
+  error?: string;
+} {
+  const passthroughFlags: string[] = [];
+  const providers: string[] = [];
+  let hasExplicitProviderFlag = false;
+
+  for (let i = 0; i < subArgs.length; i += 1) {
+    const tok = subArgs[i];
+    if (tok === "--provider" || tok === "--providers") {
+      hasExplicitProviderFlag = true;
+      passthroughFlags.push(tok);
+      if (i + 1 < subArgs.length) {
+        passthroughFlags.push(subArgs[i + 1]);
+        i += 1;
+      }
+      continue;
+    }
+    if (tok.startsWith("--provider=") || tok.startsWith("--providers=")) {
+      hasExplicitProviderFlag = true;
+      passthroughFlags.push(tok);
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      passthroughFlags.push(tok);
+      continue;
+    }
+
+    const parts = tok
+      .split(",")
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean);
+    for (const p of parts) {
+      if (p === "all" || p === "claude" || p === "codex" || p === "agy") {
+        if (!providers.includes(p)) providers.push(p);
+      } else {
+        return {
+          args: [],
+          error: `Unknown provider '${p}'. Expected: claude, codex, agy, or all (e.g. clidock install agy).`,
+        };
+      }
+    }
+  }
+
+  if (hasExplicitProviderFlag) {
+    return { args: passthroughFlags };
+  }
+
+  const providerValue =
+    providers.length === 0 || providers.includes("all") ? "all" : providers.join(",");
+  return { args: ["--provider", providerValue, ...passthroughFlags] };
+}

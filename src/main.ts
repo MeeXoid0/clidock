@@ -15,6 +15,7 @@ import {
 } from "./index.ts";
 import { computeLoginExpiryInfo } from "./core/auth_expiry.ts";
 import {
+  buildFetchBinariesCliArgs,
   extractPositionalPort,
   formatPortInUseGuidance,
   isPortInUseError,
@@ -342,13 +343,18 @@ function getFlagValue(args: readonly string[], flag: string): string | undefined
   return undefined;
 }
 
-function runHelperScriptSubprocess(scriptName: string, args: string[]): Promise<{ exitCode: number; output: string }> {
+function runHelperScriptSubprocess(
+  scriptName: string,
+  args: string[],
+  opts?: { streamOutput?: boolean },
+): Promise<{ exitCode: number; output: string }> {
   return new Promise((resolve) => {
     const scriptPath = path.join(PROJECT_ROOT, "scripts", scriptName);
+    const stream = opts?.streamOutput === true;
     const child = spawn(process.execPath, [scriptPath, ...args], {
       cwd: PROJECT_ROOT,
       env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: stream ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"],
     });
     let out = "";
     child.stdout?.on("data", (d: Buffer) => {
@@ -362,8 +368,11 @@ function runHelperScriptSubprocess(scriptName: string, args: string[]): Promise<
   });
 }
 
-function runFetchBinariesSubprocess(args: string[]): Promise<{ exitCode: number; output: string }> {
-  return runHelperScriptSubprocess("fetch-binaries.ts", args);
+function runFetchBinariesSubprocess(
+  args: string[],
+  opts?: { streamOutput?: boolean },
+): Promise<{ exitCode: number; output: string }> {
+  return runHelperScriptSubprocess("fetch-binaries.ts", args, opts);
 }
 
 function canSystemAutoOpenBrowser(): boolean {
@@ -433,15 +442,16 @@ ${c.bold}Background Daemon, Live Monitoring & Diagnostics:${c.reset}
   ${c.cyan}${cmd} config init|show|path${c.reset} Manage persistent ~/.clidock/config.json (failover & aliases)
 
 ${c.bold}Isolated Account, Binary & Release Management:${c.reset}
-  ${c.cyan}${cmd} login [claude|codex|agy] [--device-auth]${c.reset}
+  ${c.cyan}${cmd} install [claude|codex|agy|all]${c.reset}      Download & verify provider CLI binaries
+  ${c.cyan}${cmd} login [claude|codex|agy] [--device-auth]${c.reset} (auto-installs missing binary if needed)
   ${c.cyan}${cmd} logout [claude|codex|agy|all]${c.reset}
   ${c.cyan}${cmd} status${c.reset}
-  ${c.cyan}${cmd} update [--check|--rollback] [--provider claude|codex|agy|all]${c.reset}
+  ${c.cyan}${cmd} update [claude|codex|agy|all] [--check|--rollback]${c.reset}
   ${c.cyan}${cmd} self-update [--check|--version vX.Y.Z]${c.reset}
   ${c.cyan}${cmd} uninstall [--purge-state]${c.reset}
 
 ${c.bold}Interactive Slash Commands Inside Hosted Terminal:${c.reset}
-  ${c.cyan}/usage${c.reset} · ${c.cyan}/logs${c.reset} · ${c.cyan}/open <#>${c.reset} · ${c.cyan}/models${c.reset} · ${c.cyan}/reload${c.reset} · ${c.cyan}/login${c.reset} · ${c.cyan}/logout${c.reset} · ${c.cyan}/status${c.reset} · ${c.cyan}/update${c.reset} · ${c.cyan}/clear${c.reset} · ${c.cyan}/quit${c.reset}`);
+  ${c.cyan}/usage${c.reset} · ${c.cyan}/logs${c.reset} · ${c.cyan}/open <#>${c.reset} · ${c.cyan}/models${c.reset} · ${c.cyan}/install${c.reset} · ${c.cyan}/reload${c.reset} · ${c.cyan}/login${c.reset} · ${c.cyan}/logout${c.reset} · ${c.cyan}/status${c.reset} · ${c.cyan}/update${c.reset} · ${c.cyan}/clear${c.reset} · ${c.cyan}/quit${c.reset}`);
 }
 
 async function handleAuthCli(subArgs: string[]): Promise<number> {
@@ -505,7 +515,29 @@ async function handleAuthCli(subArgs: string[]): Promise<number> {
     const cfg = buildProviderConfigFromEnv(targetProvider, { logger: createSilentLogger() });
     const dock = createCliDock({ ...cfg, binaryWatchIntervalMs: 0 });
     try {
-      await dock.init();
+      let snap = await dock.init();
+      const noAutoInstall = subArgs.includes("--no-auto-install");
+
+      if (snap.versionState === "ABSENT" && !noAutoInstall) {
+        console.log(
+          `Binary for '${targetProvider}' is not installed yet — downloading latest verified binary automatically…`,
+        );
+        const dlRes = await runFetchBinariesSubprocess(["--provider", targetProvider], { streamOutput: true });
+        if (dlRes.exitCode !== 0) {
+          console.error(
+            `Failed to install '${targetProvider}' binary automatically. Retry manually with: ${cliCmdPrefix()} install ${targetProvider}`,
+          );
+          return 1;
+        }
+        snap = await dock.refreshProbes();
+        if (snap.versionState === "ABSENT") {
+          console.error(
+            `Binary for '${targetProvider}' is still absent after download. Run '${cliCmdPrefix()} doctor' to inspect paths.`,
+          );
+          return 1;
+        }
+      }
+
       let claudeSubProvider: "claudeai" | "console" | undefined;
       let sso = false;
       let email: string | undefined;
@@ -543,6 +575,9 @@ async function handleAuthCli(subArgs: string[]): Promise<number> {
         ),
       );
       return done.ok ? 0 : 1;
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      return 1;
     } finally {
       await dock.close();
     }
@@ -696,9 +731,16 @@ async function runServerCli(
     fileConfig.enableGateway === true ||
     (providers.length > 1 && !subArgs.includes("--no-gateway"));
 
-  const onUpdateBinaries = async (checkOnly: boolean): Promise<string> => {
-    const res = await runFetchBinariesSubprocess(checkOnly ? ["--check"] : []);
-    return res.output || (res.exitCode === 0 ? "Binaries up to date." : "Binary update check failed.");
+  const onUpdateBinaries = async (checkOnly: boolean, providerArg?: string): Promise<string> => {
+    const fetchArgs: string[] = [];
+    if (checkOnly) fetchArgs.push("--check");
+    if (providerArg) {
+      const built = buildFetchBinariesCliArgs([providerArg]);
+      if (built.error) return built.error;
+      fetchArgs.push(...built.args);
+    }
+    const res = await runFetchBinariesSubprocess(fetchArgs);
+    return res.output || (res.exitCode === 0 ? "Binaries up to date." : "Binary install/update failed.");
   };
 
   // Single-provider dedicated server mode
@@ -1194,22 +1236,24 @@ async function main(): Promise<void> {
     process.exit(code);
   }
 
-  // Top-level binary update shortcut (`clidock update [--check|--rollback]`)
-  if (first === "update" || first === "binaries") {
-    const res = await runFetchBinariesSubprocess(argv.slice(1));
-    console.log(res.output);
+  // Top-level binary install & update shortcuts (`clidock install [claude|codex|agy|all]`, `clidock update [provider] [--check|--rollback]`)
+  if (first === "install" || first === "update" || first === "binaries") {
+    const built = buildFetchBinariesCliArgs(argv.slice(1));
+    if (built.error) {
+      console.error(built.error);
+      process.exit(2);
+    }
+    const res = await runFetchBinariesSubprocess(built.args, { streamOutput: true });
     process.exit(res.exitCode);
   }
 
   // Self-update & uninstall commands (`clidock self-update`, `clidock uninstall`)
   if (first === "self-update" || first === "upgrade") {
-    const res = await runHelperScriptSubprocess("self-update.ts", argv.slice(1));
-    console.log(res.output);
+    const res = await runHelperScriptSubprocess("self-update.ts", argv.slice(1), { streamOutput: true });
     process.exit(res.exitCode);
   }
   if (first === "uninstall") {
-    const res = await runHelperScriptSubprocess("self-update.ts", ["--uninstall", ...argv.slice(1)]);
-    console.log(res.output);
+    const res = await runHelperScriptSubprocess("self-update.ts", ["--uninstall", ...argv.slice(1)], { streamOutput: true });
     process.exit(res.exitCode);
   }
 

@@ -34,23 +34,28 @@ irm https://raw.githubusercontent.com/MeeXoid0/clidock/main/install.ps1 | iex
 ## 快速开始
 
 ```bash
-# 1. 登录隔离订阅账号（不影响系统原有 CLI 登录）
+# 1. 手动安装或更新底层官方 CLI 二进制（若跳过，登录时也会自动按需下载）
+clidock install                       # 安装全部 3 个（或指定 clidock install agy / claude,codex）
+
+# 2. 登录隔离订阅账号（不影响系统原有 CLI 登录）
 clidock login claude
 clidock login codex
 clidock login agy
 
-# 2. 启动统一网关 (:4140) 与各独立端口 (:4141..:4143)
+# 3. 启动统一网关 (:4140) 与各独立端口 (:4141..:4143)
 clidock all
 # 若默认端口被占用，可直接指定自定义端口：
 clidock agy 5153            # 仅启动 Antigravity 在 :5153（claude / codex 同理）
 clidock all 5150            # 整体平移端口段：网关 :5150，各 Provider :5151..:5153
 
-# 3. 或者安装为系统后台服务（关闭终端不中断 Cherry Studio / Cline / Roo Code）
+# 4. 或者安装为系统后台服务（关闭终端不中断 Cherry Studio / Cline / Roo Code）
 clidock daemon install
 clidock attach [port]       # 随时接入实时 TUI 查看 /usage 与 /logs（退出不影响后台运行）
 
-# 4. 一键环境与隔离诊断
+# 5. 一键诊断、自我更新与完整卸载
 clidock doctor
+clidock self-update
+clidock daemon uninstall && clidock uninstall --purge-state  # 完整卸载（宿主机账号不受影响）
 ```
 
 ---

@@ -189,7 +189,7 @@ detect_platform() {
     Darwin) HOST_OS="darwin" ;;
     Linux)  HOST_OS="linux" ;;
     MINGW*|MSYS*|CYGWIN*)
-      die "Native Windows support is coming soon! On Windows today, please run CliDock inside WSL2 (Ubuntu), or on macOS / Linux."
+      die "Detected Windows shell (${raw_os}). Use the native PowerShell installer instead: irm https://github.com/${CLIDOCK_REPO}/releases/latest/download/install.ps1 | iex"
       ;;
     *)
       die "Unsupported operating system: ${raw_os}. CliDock supports macOS (darwin) and Linux."

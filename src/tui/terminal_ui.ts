@@ -34,7 +34,7 @@ export interface InteractiveTuiOptions {
   telemetry: TelemetryStore;
   enableColor?: boolean;
   canAutoOpenBrowser?: boolean;
-  onUpdateBinaries?: (checkOnly: boolean) => Promise<string>;
+  onUpdateBinaries?: (checkOnly: boolean, provider?: string) => Promise<string>;
   onReloadConfig?: () => Promise<string>;
   onShutdown: () => Promise<void>;
 }
@@ -100,10 +100,16 @@ const COMMAND_SPECS: readonly CommandSpec[] = [
     description: "Show ports, binary health, active turns & isolated state directories",
   },
   {
+    command: "/install",
+    aliases: ["download", "fetch"],
+    argHint: "[provider|all]",
+    description: "Download & SHA-verify missing Claude, Codex, or Antigravity CLI binaries",
+  },
+  {
     command: "/update",
     aliases: ["upgrade"],
-    argHint: "[--check]",
-    description: "Check or download latest Claude, Codex & Antigravity CLI binaries",
+    argHint: "[provider] [--check]",
+    description: "Check or update Claude, Codex & Antigravity CLI binaries",
   },
   {
     command: "/reload",
@@ -295,6 +301,38 @@ export function getSlashCommandSuggestions(
     );
   }
 
+  if (cmdName === "/install" || cmdName === "/download" || cmdName === "/fetch") {
+    return filterSubSuggestions(
+      [
+        {
+          command: "/install all",
+          description: "Install latest verified Claude, Codex & Antigravity binaries",
+          completion: "/install all",
+          executeValue: "/install all",
+        },
+        {
+          command: "/install claude",
+          description: "Install latest verified Claude Code CLI binary",
+          completion: "/install claude",
+          executeValue: "/install claude",
+        },
+        {
+          command: "/install codex",
+          description: "Install latest verified OpenAI Codex CLI binary",
+          completion: "/install codex",
+          executeValue: "/install codex",
+        },
+        {
+          command: "/install agy",
+          description: "Install latest verified Google Antigravity CLI binary",
+          completion: "/install agy",
+          executeValue: "/install agy",
+        },
+      ],
+      argQuery,
+    );
+  }
+
   if (cmdName === "/update") {
     return filterSubSuggestions(
       [
@@ -306,9 +344,27 @@ export function getSlashCommandSuggestions(
         },
         {
           command: "/update",
-          description: "Download latest Claude, Codex & Antigravity binaries into ./bin/",
+          description: "Download latest Claude, Codex & Antigravity binaries",
           completion: "/update",
           executeValue: "/update",
+        },
+        {
+          command: "/update claude",
+          description: "Update Claude Code CLI binary only",
+          completion: "/update claude",
+          executeValue: "/update claude",
+        },
+        {
+          command: "/update codex",
+          description: "Update OpenAI Codex CLI binary only",
+          completion: "/update codex",
+          executeValue: "/update codex",
+        },
+        {
+          command: "/update agy",
+          description: "Update Google Antigravity CLI binary only",
+          completion: "/update agy",
+          executeValue: "/update agy",
         },
       ],
       argQuery,
@@ -626,9 +682,11 @@ export class CliDockInteractiveSession {
           ? ` ${c.red}⚠ ${exp.warningText}${c.reset}`
           : ` ${c.yellow}⚠ ${exp.warningText}${c.reset}`
         : "";
-      const badge = st?.loggedIn
-        ? `${c.green}● signed in${c.reset}${st.subscriptionType ? ` ${c.dim}(${st.subscriptionType})${c.reset}` : ""}${expNote}`
-        : `${c.yellow}○ signed out${c.reset} ${c.gray}(/login ${p.id})${c.reset}`;
+      const badge = !p.binaryVersion
+        ? `${c.yellow}○ binary absent${c.reset} ${c.gray}(/install ${p.id} or /login ${p.id})${c.reset}`
+        : st?.loggedIn
+          ? `${c.green}● signed in${c.reset}${st.subscriptionType ? ` ${c.dim}(${st.subscriptionType})${c.reset}` : ""}${expNote}`
+          : `${c.yellow}○ signed out${c.reset} ${c.gray}(/login ${p.id})${c.reset}`;
       serviceRows.push(
         `${c.bold}${name}${c.reset} ${c.cyan}${url}${c.reset} ${c.gray}${ver}${c.reset} ${badge}`,
       );
@@ -878,6 +936,36 @@ export class CliDockInteractiveSession {
       const deviceAuth = args.includes("--device") || args.includes("--device-auth");
       const useConsole = args.includes("console") || args.includes("--console");
       const sso = args.includes("sso") || args.includes("--sso");
+      const noAutoInstall = args.includes("--no-auto-install");
+
+      // Automatically download missing provider binary on demand before starting login
+      if (!targetProv.binaryVersion && !noAutoInstall && this.opts.onUpdateBinaries) {
+        if (io.interactiveTty) {
+          process.stdout.write(
+            `${c.yellow}${providerDisplayName(targetProv.id)} binary is not installed yet — downloading latest verified binary automatically…${c.reset} ${c.gray}(Press Esc or Ctrl+C to cancel)${c.reset}\n`,
+          );
+        }
+        const dlRaced = await raceWithAbort(this.opts.onUpdateBinaries(false, targetProv.id), io.signal);
+        if (dlRaced.cancelled) {
+          return {
+            output: `${c.yellow}↺ Cancelled binary download — returned to prompt.${c.reset}`,
+            cancelled: true,
+          };
+        }
+        const refreshed = await targetProv.dock.refreshProbes().catch(() => null);
+        if (refreshed?.binaryVersion) {
+          targetProv.binaryVersion = refreshed.binaryVersion;
+          if (io.interactiveTty) {
+            process.stdout.write(
+              `  ${c.green}✓ Installed ${providerDisplayName(targetProv.id)} v${refreshed.binaryVersion}.${c.reset}\n`,
+            );
+          }
+        } else {
+          return {
+            output: `${c.red}✗ Could not install ${providerDisplayName(targetProv.id)} binary automatically.${c.reset}\n${dlRaced.value}\n${c.gray}Retry manually with: clidock install ${targetProv.id}${c.reset}`,
+          };
+        }
+      }
 
       if (io.interactiveTty) {
         process.stdout.write(
@@ -942,9 +1030,17 @@ export class CliDockInteractiveSession {
         }
       });
 
-      const raced = await raceWithAbort(handle.waitForCompletion(), io.signal, () => {
-        handle.cancel();
-      });
+      let raced;
+      try {
+        raced = await raceWithAbort(handle.waitForCompletion(), io.signal, () => {
+          handle.cancel();
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          output: `${c.red}✗ ${msg}${c.reset}`,
+        };
+      }
 
       if (raced.cancelled) {
         return {
@@ -985,16 +1081,30 @@ export class CliDockInteractiveSession {
       return { output: `${c.green}✓ ${msg}${c.reset}` };
     }
 
-    if (cmd === "/update" || cmd === "/upgrade") {
+    if (cmd === "/install" || cmd === "/download" || cmd === "/fetch" || cmd === "/update" || cmd === "/upgrade") {
       if (!this.opts.onUpdateBinaries) {
-        return { output: `${c.yellow}Binary updater callback not configured.${c.reset}` };
+        return { output: `${c.yellow}Binary installer/updater callback not configured.${c.reset}` };
       }
-      const checkOnly = args.includes("--check") || args.includes("check");
-      const raced = await raceWithAbort(this.opts.onUpdateBinaries(checkOnly), io.signal);
+      const isInstallCmd = cmd === "/install" || cmd === "/download" || cmd === "/fetch";
+      const checkOnly = !isInstallCmd && (args.includes("--check") || args.includes("check"));
+      const rawProv = args.find((a) => !a.startsWith("-") && a.toLowerCase() !== "check");
+      const defaultProv =
+        isInstallCmd && !rawProv && this.opts.providers.length === 1 ? this.opts.providers[0].id : rawProv;
+      if (io.interactiveTty && !checkOnly) {
+        process.stdout.write(
+          `${c.cyan}${isInstallCmd ? "Installing" : "Updating"} verified CLI binaries (${defaultProv ?? "all"})…${c.reset} ${c.gray}(Press Esc or Ctrl+C to cancel)${c.reset}\n`,
+        );
+      }
+      const raced = await raceWithAbort(this.opts.onUpdateBinaries(checkOnly, defaultProv), io.signal);
       if (raced.cancelled) {
-        return { output: `${c.yellow}↺ Cancelled /update.${c.reset}`, cancelled: true };
+        return { output: `${c.yellow}↺ Cancelled ${cmd}.${c.reset}`, cancelled: true };
       }
-      await Promise.all(this.opts.providers.map((p) => p.dock.refreshProbes().catch(() => null)));
+      await Promise.all(
+        this.opts.providers.map(async (p) => {
+          const snap = await p.dock.refreshProbes().catch(() => null);
+          if (snap?.binaryVersion) p.binaryVersion = snap.binaryVersion;
+        }),
+      );
       return { output: raced.value };
     }
 

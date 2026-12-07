@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import { buildChildEnv, ensureIsolatedDirectories } from "./child_env.ts";
 import { childSpawnDefaults, killProcessTree, resolveSpawnCommand } from "./core/platform.ts";
 import {
@@ -175,6 +176,16 @@ export class AuthController {
 
   public startLogin(options: AuthLoginOptions = {}): AuthLoginHandle {
     const { env, workdir } = this.getIsolatedEnv();
+    if (!fs.existsSync(this.config.binaryPath)) {
+      const msg = `Claude Code CLI binary is not installed at ${this.config.binaryPath}. Run 'clidock install claude' (or '/install claude') to download it.`;
+      return {
+        pid: undefined,
+        authUrlPromise: Promise.resolve(null),
+        submitCode: () => false,
+        waitForCompletion: () => Promise.reject(new Error(msg)),
+        cancel: () => {},
+      };
+    }
     const args = buildAuthLoginArgs(options);
     const interactive = options.interactive === true;
     const timeoutMs = options.timeoutMs ?? 5 * 60 * 1000;

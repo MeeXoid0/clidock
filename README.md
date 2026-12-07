@@ -38,50 +38,71 @@ Connect Cherry Studio, Cline, Roo Code, Cursor, Continue, Zed, OpenCode, Open We
 ### macOS & Linux (`arm64` & `x64`)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MeeXoid0/clidock/main/install.sh | bash
+curl -fsSL https://github.com/MeeXoid0/clidock/releases/latest/download/install.sh | bash
 ```
 
-Non-interactive / custom provider selection:
+During Step 3, the installer prompts you to pick which upstream provider CLIs (`claude`, `codex`, `agy`, or all 3) to download and SHA-verify into `~/.clidock/bin`. You can also pre-select non-interactively:
 
 ```bash
 # Install all 3 upstream CLIs (claude, codex, agy) non-interactively:
-curl -fsSL https://raw.githubusercontent.com/MeeXoid0/clidock/main/install.sh | bash -s -- --providers all
+curl -fsSL https://github.com/MeeXoid0/clidock/releases/latest/download/install.sh | bash -s -- --providers all
 
-# Install specific CLIs only:
-curl -fsSL https://raw.githubusercontent.com/MeeXoid0/clidock/main/install.sh | bash -s -- --providers claude,codex
+# Install specific CLIs only (or --providers none to install binaries later):
+curl -fsSL https://github.com/MeeXoid0/clidock/releases/latest/download/install.sh | bash -s -- --providers claude,agy
 ```
 
 ### Windows (PowerShell 5.1+ / PowerShell 7+, `x64` & `arm64`)
 
 ```powershell
-irm https://raw.githubusercontent.com/MeeXoid0/clidock/main/install.ps1 | iex
+irm https://github.com/MeeXoid0/clidock/releases/latest/download/install.ps1 | iex
 ```
 
-Or clone locally and install on any OS:
+*(Non-interactive Windows examples: `.\install.ps1 -Providers all -Yes` or `.\install.ps1 -Providers claude,agy`.)*
+
+Or clone locally and install on any OS (keeps repo `./.state` and `./bin` separate from a global `~/.clidock` install):
 
 ```bash
 git clone https://github.com/MeeXoid0/clidock.git
 cd clidock
-./install.sh            # macOS / Linux
+./install.sh --local    # macOS / Linux
 # .\install.ps1 -Local  # Windows PowerShell
 ```
 
 ---
 
-## Quickstart & Interactive Terminal UI
+## Quickstart: Binaries, Login, Hosting & Uninstall
 
-### 1. Authenticate Your Isolated Subscription Accounts
+### 1. Install or Update Provider Binaries (Automatic or Manual)
+
+CliDock runs isolated, unmodified official CLI binaries (`claude`, `codex`, `agy`) stored in `~/.clidock/bin` (never touching your system's global CLIs):
+
+- **Automatic on-demand install:** If you skipped binary download during setup (or add another provider later), simply running `clidock login <provider>` — or `/login <provider>` inside the TUI — **automatically downloads and SHA-verifies** the missing binary before starting sign-in *(pass `--no-auto-install` to disable)*.
+- **Manual install / update anytime:**
 
 ```bash
-clidock login claude                  # Isolated Claude subscription OAuth
+clidock install                       # Download & verify all 3 binaries (claude, codex, agy)
+clidock install agy                   # Install a single provider binary (claude | codex | agy)
+clidock install claude,codex          # Install a specific combination of providers
+clidock update --check                # Check for newer upstream CLI versions without downloading
+clidock update [claude|codex|agy|all] # Upgrade installed CLI binaries (with rollback backup)
+clidock update --rollback             # Roll back to the previous binary version
+```
+
+### 2. Isolated Login, Logout & Diagnostics
+
+Every account is stored strictly inside `~/.clidock/state/{claude,codex,agy}-home` (`0700` permissions) — your host machine's `~/.claude`, `~/.codex`, `~/.gemini`, and global Keychain entries are never modified:
+
+```bash
+clidock login claude                  # Isolated Claude subscription OAuth (auto-installs if absent)
 clidock login codex                   # Isolated ChatGPT/Codex browser OAuth
 clidock login codex --device-auth     # Headless / SSH device-code OAuth
 clidock login agy                     # Isolated Google Antigravity OAuth
+clidock logout [claude|codex|agy|all] # Sign out of isolated provider session(s)
 clidock status                        # Binary health, login expiry warnings & live quotas
 clidock doctor                        # Full runtime, proxy, isolation, binary & port diagnostics
 ```
 
-### 2. Start Hosting (Interactive TUI or Background Daemon)
+### 3. Start Hosting (Interactive TUI or Background Daemon)
 
 ```bash
 clidock all                           # Interactive TUI: all 3 providers (:4141..:4143) + Gateway (:4140)
@@ -109,13 +130,14 @@ Once started in an interactive terminal, `clidock` opens a live dashboard (`clid
 | **`/open <#>`** *(e.g. `/open 3`)* | Directly expands full request/response details of log `#3` inline |
 | **`/models [claude\|codex\|agy]`** | Lists live synced subscription models, virtual aliases (`clidock/fast`, `clidock/smart`, `clidock/reasoning`), context windows, modalities, and efforts |
 | **`/reload`** | Hot-reloads `~/.clidock/config.json` (failover chains, model aliases, concurrency limits) without restarting |
-| **`/login [claude\|codex\|agy] [--device]`** | Runs isolated OAuth / device-code login inside the live terminal and hot-reloads unlocked models & quotas |
+| **`/login [claude\|codex\|agy] [--device]`** | Runs isolated OAuth / device-code login inside the live terminal (auto-installing the binary if absent) and hot-reloads unlocked models & quotas |
 | **`/logout [claude\|codex\|agy]`** | Signs out of the isolated provider state without touching your host machine's global CLI logins |
+| **`/install [claude\|codex\|agy\|all]`** | Downloads & SHA-verifies missing upstream provider CLI binaries right inside the live TUI |
 | **`/status`** *(or `/health`)* | Displays ports, binary versions, circuit breakers, active/queued requests, and isolated state paths |
-| **`/update [--check]`** | Checks or downloads & SHA-verifies the latest upstream `claude`, `codex`, and `agy` binaries |
+| **`/update [provider] [--check]`** | Checks or downloads & SHA-verifies the latest upstream `claude`, `codex`, and `agy` binaries |
 | **`/clear`** / **`/help`** / **`/quit`** | Clears screen (or `/clear logs`), prints command help, or gracefully stops the server |
 
-### 3. Persistent Config, Virtual Aliases, Failover & Claude Warm Pool (`v0.2.0`)
+### 4. Persistent Config, Virtual Aliases, Failover & Claude Warm Pool (`v0.2.0+`)
 
 Generate a starter config at `~/.clidock/config.json` (`CLI flags > CLIDOCK_* env > config.json > defaults`):
 
@@ -155,7 +177,19 @@ Example `~/.clidock/config.json`:
 - **Opt-in Quota-Aware Failover:** Off by default so model identity never changes silently. When enabled, CliDock checks live cached quotas + circuit-breaker state before dispatch and fails over **only before the first stream byte**, exposing `X-CliDock-Failover` and `X-CliDock-Model-Actual` headers.
 - **Virtual Tier & Legacy Model Aliases:** Use `clidock/fast`, `clidock/smart`, `clidock/reasoning`, or remap hardcoded IDE dropdown IDs (`gpt-4o`, `claude-3-5-sonnet`) to any enabled provider.
 - **Agentic Prompt-Cache Continuity:** `WarmSessionPool` preserves warm sessions across multi-step `tool_result` agent loops (`Cline`, `Roo Code`, `Cursor`) and bounded JSON Schema normalization prevents `$ref`/`$defs`/nullable tool rejections.
-- **Updates & Diagnostics:** `clidock update`, `clidock self-update`, `clidock doctor`, `clidock usage`, `clidock monitor`, `clidock uninstall`.
+
+### 5. Updating & Uninstalling CliDock
+
+```bash
+# Self-update CliDock to the latest verified GitHub Release:
+clidock self-update --check           # Check for a newer CliDock release
+clidock self-update                   # Atomically upgrade ~/.clidock/current
+
+# Uninstall CliDock cleanly (host ~/.claude, ~/.codex, ~/.gemini are NEVER touched):
+clidock daemon uninstall              # Stop & remove background login service (if installed)
+clidock uninstall                     # Remove app shims & binaries (keeps isolated logins in ~/.clidock/state)
+clidock uninstall --purge-state       # Full removal including isolated ~/.clidock/state & config
+```
 
 ---
 

@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.2.1] - 2026-12-07
+
+### Added
+- **First-Class Provider Binary Installation (`clidock install` & `/install`) + On-Demand Auto-Install:**
+  - Added `clidock install [claude|codex|agy|all]` (plus positional provider support on `clidock update [provider]`) and interactive `/install [provider]` inside the live TUI, streaming download & SHA-verification progress live to the terminal.
+  - Running `clidock login <provider>` or `/login <provider>` when that provider's binary is absent now **automatically downloads and verifies** the missing binary on demand before starting OAuth login (opt out via `--no-auto-install`).
+  - Improved the TUI startup banner badge for absent binaries (`○ binary absent (/install <provider> or /login <provider>)`).
+- **Expanded Setup, Binary Install, Login & Uninstall Documentation:** Updated `README.md` and `README.zh-CN.md` with clear instructions covering global vs local install setup, automatic & manual provider binary installation, isolated login/logout, self-update, and full uninstall (`clidock uninstall` / `--purge-state`).
+
+### Fixed
+- **Prevented unhandled `ENOENT` crash on missing-binary login:** Added upfront binary existence checks and `child.on("error")` handlers to `startAuthLogin()` in `src/providers/agy/backend.ts`, `src/providers/codex/backend.ts`, and `src/auth_controller.ts`, plus clean TUI error handling so missing binaries never crash Node.
+- **Updated Windows Git Bash hint in `install.sh`:** Directed MINGW/MSYS/Cygwin shells directly to the native PowerShell `install.ps1` one-liner.
+
+---
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

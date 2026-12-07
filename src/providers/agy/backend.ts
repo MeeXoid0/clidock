@@ -985,6 +985,17 @@ export class AgyDockEngine implements CliDockServerEngine {
     } = {},
   ): AuthLoginHandle {
     this.ensureDirs();
+    if (!fs.existsSync(this.binaryPath)) {
+      const msg = `Google Antigravity CLI binary is not installed at ${this.binaryPath}. Run 'clidock install agy' (or '/install agy') to download it.`;
+      return {
+        pid: undefined,
+        authUrlPromise: Promise.resolve(null),
+        submitCode: () => false,
+        waitForCompletion: () => Promise.reject(new Error(msg)),
+        cancel: () => {},
+      };
+    }
+
     const interactive = options.interactive === true;
     const allowBrowser = options.allowBrowserOpen ?? interactive;
     const timeoutMs = options.timeoutMs ?? 5 * 60 * 1000;
@@ -1064,18 +1075,48 @@ export class AgyDockEngine implements CliDockServerEngine {
     };
 
     const completionPromise = new Promise<AuthLoginCompletion>((resolve, reject) => {
+      let settled = false;
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         cleanupHelper();
         try {
           child.kill("SIGTERM");
         } catch {
           // ignore
         }
+        if (!urlResolved) {
+          urlResolved = true;
+          resolveUrl(detectedUrl);
+        }
         reject(new Error(`Antigravity login timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref();
 
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupHelper();
+        if (!urlResolved) {
+          urlResolved = true;
+          resolveUrl(detectedUrl);
+        }
+        const code = (err as { code?: string }).code;
+        if (code === "ENOENT") {
+          reject(
+            new Error(
+              `Google Antigravity CLI binary is not installed at ${this.binaryPath}. Run 'clidock install agy' (or '/install agy') to download it.`,
+            ),
+          );
+          return;
+        }
+        reject(err);
+      });
+
       child.on("close", async (code) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         cleanupHelper();
         if (!urlResolved) {

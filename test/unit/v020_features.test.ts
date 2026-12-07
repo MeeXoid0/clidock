@@ -10,6 +10,7 @@ import {
   hasExpiredQuotaCooldown,
 } from "../../src/core/auth_expiry.ts";
 import {
+  buildFetchBinariesCliArgs,
   extractPositionalPort,
   formatPortInUseGuidance,
   isPortInUseError,
@@ -804,5 +805,49 @@ describe("v0.2.0 Core Fixes, Optimizations, Failover, Warm Pool, Config, Daemon 
     });
     assert.ok(otherMsg.includes("./clidock agy 5153"));
     assert.ok(otherMsg.includes("./clidock config init"));
+  });
+
+  it("handles missing binaries gracefully on login without ENOENT crashes and builds install/update provider args cleanly", async () => {
+    assert.deepEqual(buildFetchBinariesCliArgs([]).args, ["--provider", "all"]);
+    assert.deepEqual(buildFetchBinariesCliArgs(["agy"]).args, ["--provider", "agy"]);
+    assert.deepEqual(buildFetchBinariesCliArgs(["claude,codex"]).args, ["--provider", "claude,codex"]);
+    assert.deepEqual(buildFetchBinariesCliArgs(["claude", "agy", "--check"]).args, ["--provider", "claude,agy", "--check"]);
+    assert.deepEqual(buildFetchBinariesCliArgs(["--provider", "codex", "--rollback"]).args, [
+      "--provider",
+      "codex",
+      "--rollback",
+    ]);
+    assert.match(buildFetchBinariesCliArgs(["bogus"]).error ?? "", /Unknown provider 'bogus'/);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "clidock-absent-login-"));
+    const missingBin = path.join(tmpRoot, "does-not-exist-bin");
+    try {
+      for (const provider of ["claude", "codex", "agy"] as const) {
+        const dock = createCliDock({
+          provider,
+          binaryPath: missingBin,
+          configDir: path.join(tmpRoot, `${provider}-home`),
+          workdir: path.join(tmpRoot, `${provider}-wd`),
+          tmpDir: path.join(tmpRoot, "tmp"),
+          binaryWatchIntervalMs: 0,
+        });
+        try {
+          const handle = dock.auth.startLogin({
+            interactive: false,
+            deviceAuth: true,
+          } as Parameters<typeof dock.auth.startLogin>[0]);
+          const authUrl = await handle.authUrlPromise;
+          assert.equal(authUrl, null);
+          await assert.rejects(
+            () => handle.waitForCompletion(),
+            new RegExp(`clidock install ${provider}`),
+          );
+        } finally {
+          await dock.close();
+        }
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
   });
 });

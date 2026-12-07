@@ -1,6 +1,6 @@
 {
   "name": "clidock",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Standalone, zero-dependency multi-provider CLI dock (Claude Code, OpenAI Codex, Google Antigravity) with interactive TUI, live quota & token monitoring, quota-aware failover, native OS daemon, and isolated Anthropic & OpenAI loopback HTTP APIs for macOS, Linux, and Windows.",
   "license": "MIT",
   "type": "module",

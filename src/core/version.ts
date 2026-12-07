@@ -12,7 +12,7 @@ function loadPackageMetadata(): { version: string; defaultRepo: string } {
     const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../package.json");
     const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as PackageManifestShape;
     const version =
-      typeof parsed.version === "string" && parsed.version.trim().length > 0 ? parsed.version.trim() : "0.2.0";
+      typeof parsed.version === "string" && parsed.version.trim().length > 0 ? parsed.version.trim() : "0.2.1";
 
     let defaultRepo = "MeeXoid0/clidock";
     const repoField = parsed.repository;
@@ -29,7 +29,7 @@ function loadPackageMetadata(): { version: string; defaultRepo: string } {
 
     return { version, defaultRepo };
   } catch {
-    return { version: "0.2.0", defaultRepo: "MeeXoid0/clidock" };
+    return { version: "0.2.1", defaultRepo: "MeeXoid0/clidock" };
   }
 }
 
