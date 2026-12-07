@@ -12,12 +12,20 @@ import type {
   AuthStatusResult,
 } from "../../auth_controller.ts";
 import { sweepTempDirectory } from "../../child_env.ts";
+import { hasExpiredQuotaCooldown } from "../../core/auth_expiry.ts";
 import { ConcurrencyGate } from "../../core/concurrency_gate.ts";
 import { JsonRpcRemoteError, JsonRpcStdioClient } from "../../core/jsonrpc_stdio_client.ts";
+import { childSpawnDefaults, chmodIfPosix, isWindows, killProcessTree, resolveSpawnCommand } from "../../core/platform.ts";
+import { normalizeCallerTools } from "../../core/schema_normalizer.ts";
 import { TelemetryStore } from "../../core/telemetry.ts";
 import type { CliDockConfig, CliDockServerEngine, DualModelListResponse } from "../../core/types.ts";
 import { CLIDOCK_VERSION } from "../../core/version.ts";
-import { computeCanonicalHash, ensureIsolatedGitBarrier, WarmSessionPool } from "../../core/warm_session_pool.ts";
+import {
+  computeCanonicalHash,
+  ensureIsolatedGitBarrier,
+  WarmSessionPool,
+  type WarmPoolContentBlock,
+} from "../../core/warm_session_pool.ts";
 import {
   DockError,
   DockEventBus,
@@ -63,6 +71,7 @@ import {
   buildAgyNewSessionParams,
   buildAgyPrintStructuredArgs,
   buildAgyQuotaPrintArgs,
+  readAgyIsolatedTokenExpiry,
   resolveAgyBinaryPath,
   seedAgyIsolatedConfig,
 } from "./adapter.ts";
@@ -203,6 +212,7 @@ export class AgyDockEngine implements CliDockServerEngine {
   private acpClient: JsonRpcStdioClient | null = null;
 
   private latestQuota: QuotaSnapshot | null = null;
+  private lastCooldownReprobeAtMs: number = 0;
   private initialized: boolean = false;
 
   constructor(config: CliDockConfig = {}) {
@@ -279,14 +289,18 @@ export class AgyDockEngine implements CliDockServerEngine {
   private ensureDirs(): void {
     for (const dir of [this.configDir, this.workdir, this.tmpDir]) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      try {
-        fs.chmodSync(dir, 0o700);
-      } catch {
-        // ignore
-      }
+      chmodIfPosix(dir, 0o700);
     }
     ensureIsolatedGitBarrier(this.workdir);
     seedAgyIsolatedConfig(this.configDir);
+  }
+
+  private maybeReprobeExpiredCooldown(): void {
+    if (!hasExpiredQuotaCooldown(this.latestQuota)) return;
+    const now = Date.now();
+    if (now - this.lastCooldownReprobeAtMs < 30_000) return;
+    this.lastCooldownReprobeAtMs = now;
+    void this.refreshQuota().catch(() => {});
   }
 
   private getOrCreateAcpClient(): JsonRpcStdioClient {
@@ -356,9 +370,11 @@ export class AgyDockEngine implements CliDockServerEngine {
       let stdout = "";
       let stderr = "";
       let settled = false;
-      const child = spawn(this.binaryPath, args, {
+      const shortCmd = resolveSpawnCommand(this.binaryPath, args);
+      const child = spawn(shortCmd.command, shortCmd.args, {
         cwd: this.workdir,
         env,
+        windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
       const timer = setTimeout(() => {
@@ -497,6 +513,7 @@ export class AgyDockEngine implements CliDockServerEngine {
   }
 
   public quota(): QuotaSnapshot | null {
+    this.maybeReprobeExpiredCooldown();
     return this.latestQuota ? { ...this.latestQuota } : null;
   }
 
@@ -945,13 +962,14 @@ export class AgyDockEngine implements CliDockServerEngine {
     this.ensureDirs();
     const loggedIn = await this.syncModelsFromCli();
     const email = loggedIn ? this.detectSignedInEmail() : null;
+    const loginExpiresAt = loggedIn ? readAgyIsolatedTokenExpiry(this.configDir) : null;
     return {
       loggedIn,
       authMethod: loggedIn ? "oauth-personal" : "none",
       apiProvider: "google-antigravity",
       configDirectory: this.configDir,
       projectsDirectory: path.join(this.configDir, ".gemini", "config", "projects"),
-      loginExpiresAt: null,
+      loginExpiresAt,
       email,
       orgId: null,
       orgName: null,
@@ -975,9 +993,15 @@ export class AgyDockEngine implements CliDockServerEngine {
     // If neither interactive nor browser-allowed, capture OAuth URL cleanly via ANTIGRAVITY_OPEN_URL echo script
     let helperScriptPath: string | null = null;
     if (!interactive && !allowBrowser) {
-      helperScriptPath = path.join(this.tmpDir, `agy-open-url-${crypto.randomUUID()}.sh`);
-      fs.writeFileSync(helperScriptPath, '#!/bin/sh\necho "AGY_OAUTH_URL: $1"\n', { mode: 0o700 });
-      fs.chmodSync(helperScriptPath, 0o700);
+      if (isWindows()) {
+        helperScriptPath = path.join(this.tmpDir, `agy-open-url-${crypto.randomUUID()}.cmd`);
+        fs.writeFileSync(helperScriptPath, "@echo off\r\necho AGY_OAUTH_URL: %~1\r\n");
+      } else {
+        const shPath = path.join(this.tmpDir, `agy-open-url-${crypto.randomUUID()}.sh`);
+        fs.writeFileSync(shPath, '#!/bin/sh\necho "AGY_OAUTH_URL: $1"\n', { mode: 0o700 });
+        chmodIfPosix(shPath, 0o700);
+        helperScriptPath = shPath;
+      }
     }
 
     const env = buildAgyChildEnv({
@@ -989,10 +1013,11 @@ export class AgyDockEngine implements CliDockServerEngine {
       allowBrowserOpen: allowBrowser,
     });
 
-    const child = spawn(this.binaryPath, args, {
+    const loginCmd = resolveSpawnCommand(this.binaryPath, args);
+    const child = spawn(loginCmd.command, loginCmd.args, {
       cwd: this.workdir,
       env,
-      detached: !interactive,
+      ...childSpawnDefaults(!interactive),
       stdio: interactive ? ["inherit", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
     });
 
@@ -1086,7 +1111,7 @@ export class AgyDockEngine implements CliDockServerEngine {
         cleanupHelper();
         try {
           if (!interactive && child.pid) {
-            process.kill(-child.pid, "SIGTERM");
+            killProcessTree(child.pid, "SIGTERM");
           } else {
             child.kill("SIGTERM");
           }
@@ -1163,10 +1188,11 @@ export class AgyDockEngine implements CliDockServerEngine {
       jsonSchema: opts.jsonSchemaStr,
     });
 
-    const child = spawn(this.binaryPath, args, {
+    const printCmd = resolveSpawnCommand(this.binaryPath, args);
+    const child = spawn(printCmd.command, printCmd.args, {
       cwd: this.workdir,
       env,
-      detached: true,
+      ...childSpawnDefaults(true),
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -1181,11 +1207,7 @@ export class AgyDockEngine implements CliDockServerEngine {
 
     const onAbort = (): void => {
       if (child.pid) {
-        try {
-          process.kill(-child.pid, "SIGTERM");
-        } catch {
-          child.kill("SIGTERM");
-        }
+        killProcessTree(child.pid, "SIGTERM");
       }
     };
     opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -1530,24 +1552,29 @@ export class AgyDockEngine implements CliDockServerEngine {
     }
 
     // Primary persistent ACP JSON-RPC path (with automatic prefix-matched WarmSessionPool for prompt caching!)
+    const normTools = normalizeCallerTools(tools);
+    const normalizedTools = normTools.tools;
+    const normalizedSchemaCount = normTools.modifiedCount;
+
     const client = this.getOrCreateAcpClient();
     const canPoolSession = !validated.assistantPrefillPrefix && toolChoiceDirective === "";
     const sessionConfigHash = computeCanonicalHash({
       model,
       systemPrompt: systemPrompt.trim(),
-      tools: tools.map((t) => ({ name: t.name, description: t.description ?? "", input_schema: t.input_schema })),
+      tools: normalizedTools.map((t) => ({ name: t.name, description: t.description ?? "", input_schema: t.input_schema })),
     });
 
     const warmHit = canPoolSession
       ? this.warmSessions.checkoutMatchingPrefix({
         configHash: sessionConfigHash,
         incomingMessages: validated.messages,
+        allowToolResultDelta: true,
       })
       : null;
 
     let mcpSession: McpBridgeSession | null = warmHit ? warmHit.entry.payload.mcpSession : null;
-    if (!warmHit && tools.length > 0) {
-      mcpSession = await this.mcpBroker.registerTools(tools);
+    if (!warmHit && normalizedTools.length > 0) {
+      mcpSession = await this.mcpBroker.registerTools(normalizedTools);
     }
 
     const sourceBlocks = warmHit
@@ -1877,7 +1904,29 @@ export class AgyDockEngine implements CliDockServerEngine {
         if (sessionId) {
           void client.notify(AGY_ACP_METHODS.sessionCancel, { sessionId }).catch(() => { });
         }
-        cleanupSession();
+        if (canPoolSession && !opts.signal?.aborted && sessionId) {
+          const pooledSid = sessionId;
+          const pooledMcp = mcpSession;
+          sessionCheckedBackIn = true;
+          sessionId = null;
+          mcpSession = null;
+          unsubNotif();
+          const assistantBlocks: WarmPoolContentBlock[] = [];
+          if (assistantReplyText) {
+            assistantBlocks.push({ type: "text", text: assistantReplyText });
+          }
+          assistantBlocks.push({ type: "tool_use", id: callId, name: origName, input: inputObj });
+          this.warmSessions.checkin({
+            id: pooledSid,
+            configHash: sessionConfigHash,
+            requestMessages: validated.messages,
+            assistantBlocks,
+            payload: { sessionId: pooledSid, mcpSession: pooledMcp, currentEffort: effort },
+            onDispose: () => disposeSessionAndMcp(pooledSid, pooledMcp),
+          });
+        } else {
+          cleanupSession();
+        }
         queue.finish();
       }
     });
@@ -2093,6 +2142,7 @@ export class AgyDockEngine implements CliDockServerEngine {
 
     const headers: Record<string, string> = {
       "X-CliDock-Session": warmHit ? "hit" : "miss",
+      ...(normalizedSchemaCount > 0 ? { "X-CliDock-Normalized-Schemas": String(normalizedSchemaCount) } : {}),
     };
     if (ignoredParams.length > 0) headers["X-Layer-Ignored-Params"] = [...new Set(ignoredParams)].join(",");
     if (assistedParams.length > 0) headers["X-Layer-Assisted-Params"] = [...new Set(assistedParams)].join(",");

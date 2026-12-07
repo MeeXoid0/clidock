@@ -2,6 +2,15 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { decodeJwtExpIso } from "../../core/auth_expiry.ts";
+import {
+  chmodIfPosix,
+  defaultSystemPath,
+  noopExecutableForPlatform,
+  resolvePlatformBinaryPath,
+  resolveSpawnCommand,
+} from "../../core/platform.ts";
+import { applyLoopbackNoProxy } from "../../core/proxy_env.ts";
 import type { CapabilityEntry, CapabilityName, ProbeSnapshot, VersionState } from "../claude/adapter.ts";
 
 /**
@@ -68,10 +77,44 @@ export const AGY_ACP_UPDATES = Object.freeze({
 });
 
 export function resolveAgyBinaryPath(projectRoot: string, configuredPath?: string): string {
-  if (configuredPath && configuredPath.trim().length > 0) {
-    return path.resolve(configuredPath.trim());
+  return resolvePlatformBinaryPath(projectRoot, "agy", configuredPath);
+}
+
+/**
+ * Inspects isolated Antigravity file-stored credentials (read-only) to determine OAuth
+ * token expiration metadata when available.
+ */
+export function readAgyIsolatedTokenExpiry(configDir: string): string | null {
+  try {
+    const resolved = path.resolve(configDir);
+    const candidates = [
+      path.join(resolved, ".gemini", "oauth_creds.json"),
+      path.join(resolved, ".gemini", "antigravity-cli", "oauth_creds.json"),
+      path.join(resolved, ".gemini", "antigravity-cli", "credentials.json"),
+      path.join(resolved, ".gemini", "antigravity-cli", "tokens.json"),
+    ];
+    for (const file of candidates) {
+      if (!fs.existsSync(file)) continue;
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      for (const k of ["expiry_date", "expires_at", "expiresAt", "expiry"]) {
+        const val = raw[k];
+        if (typeof val === "number" && val > 1_000_000_000) {
+          const ms = val > 1e12 ? val : val * 1000;
+          return new Date(ms).toISOString();
+        }
+        if (typeof val === "string" && Number.isFinite(Date.parse(val))) {
+          return new Date(val).toISOString();
+        }
+      }
+      for (const k of ["id_token", "access_token", "token"]) {
+        const expIso = decodeJwtExpIso(typeof raw[k] === "string" ? String(raw[k]) : null);
+        if (expIso) return expIso;
+      }
+    }
+    return null;
+  } catch {
+    return null;
   }
-  return path.join(projectRoot, "bin", "agy");
 }
 
 export function validateAgyConfigDir(
@@ -113,10 +156,9 @@ export function buildAgyChildEnv(options: {
   if (!iso.ok) {
     throw new Error(iso.reason);
   }
-  const nodeBinDir = path.dirname(process.execPath);
   const source: Record<string, string | undefined> = options.baseEnv ?? {
     USER: os.userInfo().username,
-    PATH: `${nodeBinDir}:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin`,
+    PATH: defaultSystemPath(),
   };
   const scrubLower = new Set(AGY_ENV_POLICY.scrub.map((s) => s.toLowerCase()));
   const env: NodeJS.ProcessEnv = {};
@@ -131,9 +173,11 @@ export function buildAgyChildEnv(options: {
   }
 
   env.HOME = iso.resolved;
+  env.USERPROFILE = iso.resolved;
   env.TMPDIR = path.resolve(options.tmpDir);
-  env.NO_PROXY = env.NO_PROXY ? `${env.NO_PROXY},127.0.0.1,localhost` : "127.0.0.1,localhost";
-  env.no_proxy = env.NO_PROXY;
+  env.TMP = env.TMPDIR;
+  env.TEMP = env.TMPDIR;
+  applyLoopbackNoProxy(env);
 
   if (options.agyAccount && options.agyAccount.trim()) {
     env.AGY_ACCOUNT = options.agyAccount.trim();
@@ -145,7 +189,7 @@ export function buildAgyChildEnv(options: {
     env.ANTIGRAVITY_OPEN_URL = options.openUrlCommand.trim();
   } else if (!options.allowBrowserOpen) {
     // Prevent non-interactive calls from ever popping open a browser window when logged out
-    env.ANTIGRAVITY_OPEN_URL = fs.existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true";
+    env.ANTIGRAVITY_OPEN_URL = noopExecutableForPlatform();
   }
 
   return env;
@@ -333,7 +377,8 @@ function runProbe(
     let settled = false;
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(binaryPath, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+      const cmd = resolveSpawnCommand(binaryPath, args);
+      child = spawn(cmd.command, cmd.args, { cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     } catch (err) {
       resolve({ stdout: "", stderr: "", exitCode: null, error: err instanceof Error ? err.message : String(err) });
       return;

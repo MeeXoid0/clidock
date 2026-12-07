@@ -11,12 +11,20 @@ import type {
   AuthStatusResult,
 } from "../../auth_controller.ts";
 import { sweepTempDirectory } from "../../child_env.ts";
+import { hasExpiredQuotaCooldown } from "../../core/auth_expiry.ts";
 import { ConcurrencyGate } from "../../core/concurrency_gate.ts";
 import { JsonRpcStdioClient } from "../../core/jsonrpc_stdio_client.ts";
+import { chmodIfPosix, resolveSpawnCommand } from "../../core/platform.ts";
+import { normalizeToolInputSchema } from "../../core/schema_normalizer.ts";
 import { TelemetryStore } from "../../core/telemetry.ts";
 import type { CliDockConfig, CliDockServerEngine, DualModelListResponse } from "../../core/types.ts";
 import { CLIDOCK_VERSION } from "../../core/version.ts";
-import { computeCanonicalHash, ensureIsolatedGitBarrier, WarmSessionPool } from "../../core/warm_session_pool.ts";
+import {
+  computeCanonicalHash,
+  ensureIsolatedGitBarrier,
+  WarmSessionPool,
+  type WarmPoolContentBlock,
+} from "../../core/warm_session_pool.ts";
 import {
   DockError,
   DockEventBus,
@@ -59,6 +67,7 @@ import {
   buildCodexThreadWebSearchConfig,
   CODEX_RPC_METHODS,
   CodexCapabilityRegistry,
+  readCodexIsolatedTokenExpiry,
   resolveCodexBinaryPath,
 } from "./adapter.ts";
 import { DEFAULT_CODEX_STATIC_MODELS } from "./catalog.ts";
@@ -335,6 +344,7 @@ export class CodexDockEngine implements CliDockServerEngine {
   private rpcClient: JsonRpcStdioClient | null = null;
 
   private latestQuota: QuotaSnapshot | null = null;
+  private lastCooldownReprobeAtMs: number = 0;
   private initialized: boolean = false;
 
   constructor(config: CliDockConfig = {}) {
@@ -411,13 +421,17 @@ export class CodexDockEngine implements CliDockServerEngine {
   private ensureDirs(): void {
     for (const dir of [this.configDir, this.workdir, this.tmpDir]) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      try {
-        fs.chmodSync(dir, 0o700);
-      } catch {
-        // ignore
-      }
+      chmodIfPosix(dir, 0o700);
     }
     ensureIsolatedGitBarrier(this.workdir);
+  }
+
+  private maybeReprobeExpiredCooldown(): void {
+    if (!hasExpiredQuotaCooldown(this.latestQuota)) return;
+    const now = Date.now();
+    if (now - this.lastCooldownReprobeAtMs < 30_000) return;
+    this.lastCooldownReprobeAtMs = now;
+    void this.refreshQuota().catch(() => {});
   }
 
   private getOrCreateRpcClient(): JsonRpcStdioClient {
@@ -575,6 +589,7 @@ export class CodexDockEngine implements CliDockServerEngine {
   }
 
   public quota(): QuotaSnapshot | null {
+    this.maybeReprobeExpiredCooldown();
     return this.latestQuota ? { ...this.latestQuota } : null;
   }
 
@@ -667,13 +682,17 @@ export class CodexDockEngine implements CliDockServerEngine {
       const acct = res.account && typeof res.account === "object" ? (res.account as Record<string, unknown>) : null;
       if (acct) {
         const acctType = typeof acct.type === "string" ? acct.type : "chatgpt";
+        const loginExpiresAt =
+          typeof acct.expiresAt === "string"
+            ? acct.expiresAt
+            : readCodexIsolatedTokenExpiry(this.configDir);
         return {
           loggedIn: true,
           authMethod: acctType,
           apiProvider: "openai",
           configDirectory: this.configDir,
           projectsDirectory: null,
-          loginExpiresAt: null,
+          loginExpiresAt,
           email: typeof acct.email === "string" ? acct.email : null,
           orgId: typeof res.userId === "string" ? res.userId : null,
           orgName: typeof acct.workspaceName === "string" ? acct.workspaceName : null,
@@ -802,9 +821,11 @@ export class CodexDockEngine implements CliDockServerEngine {
       baseEnv: this.baseEnv,
     });
     const args = buildCodexAuthLoginArgs({ deviceAuth: options.deviceAuth });
-    const child = spawn(this.binaryPath, args, {
+    const loginCmd = resolveSpawnCommand(this.binaryPath, args);
+    const child = spawn(loginCmd.command, loginCmd.args, {
       cwd: this.workdir,
       env,
+      windowsHide: true,
       stdio: ["inherit", "pipe", "pipe"],
     });
 
@@ -904,9 +925,11 @@ export class CodexDockEngine implements CliDockServerEngine {
     } catch {
       const env = buildCodexChildEnv({ configDir: this.configDir, tmpDir: this.tmpDir, baseEnv: this.baseEnv });
       await new Promise<void>((resolve) => {
-        const child = spawn(this.binaryPath, buildCodexAuthLogoutArgs(), {
+        const logoutCmd = resolveSpawnCommand(this.binaryPath, buildCodexAuthLogoutArgs());
+        const child = spawn(logoutCmd.command, logoutCmd.args, {
           cwd: this.workdir,
           env,
+          windowsHide: true,
           stdio: ["ignore", "pipe", "pipe"],
         });
         child.stdout?.on("data", (d: Buffer) => {
@@ -1118,12 +1141,17 @@ export class CodexDockEngine implements CliDockServerEngine {
     }
     const baseInstructions = systemText.trim().length > 0 ? systemText : NEUTRAL_CODEX_BASE_INSTRUCTIONS;
 
-    const dynamicTools = tools.map((t) => ({
-      type: "function",
-      name: t.name,
-      description: t.description ?? "",
-      inputSchema: t.input_schema,
-    }));
+    let normalizedSchemaCount = 0;
+    const dynamicTools = tools.map((t) => {
+      const norm = normalizeToolInputSchema(t.input_schema);
+      if (norm.modified) normalizedSchemaCount += 1;
+      return {
+        type: "function",
+        name: t.name,
+        description: t.description ?? "",
+        inputSchema: norm.schema,
+      };
+    });
 
     const canPoolThread = !validated.assistantPrefillPrefix && toolChoiceDirective === "";
     const threadConfigHash = computeCanonicalHash({
@@ -1145,6 +1173,7 @@ export class CodexDockEngine implements CliDockServerEngine {
       ? this.warmThreads.checkoutMatchingPrefix({
           configHash: threadConfigHash,
           incomingMessages: validated.messages,
+          allowToolResultDelta: true,
         })
       : null;
 
@@ -1347,7 +1376,31 @@ export class CodexDockEngine implements CliDockServerEngine {
         });
       }
 
-      cleanupListenersAndThread();
+      if (canPoolThread && !opts.signal?.aborted && threadId) {
+        const pooledTid = threadId;
+        threadCheckedBackIn = true;
+        threadId = null;
+        const assistantBlocks: WarmPoolContentBlock[] = [];
+        if (assistantReplyText) {
+          assistantBlocks.push({ type: "text", text: assistantReplyText });
+        }
+        for (const tc of pendingToolCalls) {
+          assistantBlocks.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.args });
+        }
+        cleanupListenersAndThread();
+        this.warmThreads.checkin({
+          id: pooledTid,
+          configHash: threadConfigHash,
+          requestMessages: validated.messages,
+          assistantBlocks,
+          payload: { threadId: pooledTid },
+          onDispose: () => {
+            void client.request(CODEX_RPC_METHODS.threadUnsubscribe, { threadId: pooledTid }, { timeoutMs: 3000 }).catch(() => {});
+          },
+        });
+      } else {
+        cleanupListenersAndThread();
+      }
       queue.finish();
     };
 
@@ -1658,9 +1711,10 @@ export class CodexDockEngine implements CliDockServerEngine {
       throw norm;
     }
 
-    const headers = {
+    const headers: Record<string, string> = {
       ...this.buildHeaders(ignoredParams, assistedParams, filteredThinking),
       "X-CliDock-Session": warmHit ? "hit" : "miss",
+      ...(normalizedSchemaCount > 0 ? { "X-CliDock-Normalized-Schemas": String(normalizedSchemaCount) } : {}),
     };
     const self = this;
 

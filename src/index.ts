@@ -11,6 +11,7 @@ import {
   wrapEngineAsCliDock,
   type MultiDock,
   type MultiDockConfig,
+  type MultiDockFailoverOptions,
   type MultiDockListenResult,
 } from "./core/multi_dock.ts";
 import {
@@ -88,6 +89,7 @@ export type {
   ModelUsageStats,
   MultiDock,
   MultiDockConfig,
+  MultiDockFailoverOptions,
   MultiDockListenResult,
   ProbeSnapshot,
   ProviderId,
@@ -169,6 +171,9 @@ export function createMultiDock(config: MultiDockConfig = {}): MultiDock {
             corsOrigins: config.corsOrigins,
             allowDesktopOrigins: config.allowDesktopOrigins,
             enableControlApi: config.enableControlApi,
+            failover: config.failover,
+            modelAliases: config.modelAliases,
+            enableDefaultAliases: config.enableDefaultAliases,
             telemetry: sharedTelemetry,
             logger: config.logger,
           }),
@@ -186,14 +191,20 @@ export function createMultiDock(config: MultiDockConfig = {}): MultiDock {
       return Object.fromEntries(entries) as Record<ProviderId, ProbeSnapshot>;
     },
     listenAll: async () => {
-      const provListens = await Promise.all(
-        [...docks.entries()].map(async ([id, d]) => [id, await d.listen()] as const),
-      );
-      const gwListen = gateway ? await gateway.listen() : null;
-      return {
-        providers: Object.fromEntries(provListens) as Partial<Record<ProviderId, HttpListenInfo>>,
-        gateway: gwListen,
-      };
+      try {
+        const provListens = await Promise.all(
+          [...docks.entries()].map(async ([id, d]) => [id, await d.listen()] as const),
+        );
+        const gwListen = gateway ? await gateway.listen() : null;
+        return {
+          providers: Object.fromEntries(provListens) as Partial<Record<ProviderId, HttpListenInfo>>,
+          gateway: gwListen,
+        };
+      } catch (err) {
+        if (gateway) await gateway.close().catch(() => {});
+        await Promise.all([...docks.values()].map((d) => d.close().catch(() => {})));
+        throw err;
+      }
     },
     healthAll: () => {
       if (gateway) return gateway.health() as Record<string, unknown>;

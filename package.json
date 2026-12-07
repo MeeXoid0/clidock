@@ -1,7 +1,7 @@
 {
   "name": "clidock",
-  "version": "0.1.0",
-  "description": "Standalone, zero-dependency multi-provider CLI dock (Claude Code, OpenAI Codex, Google Antigravity) with interactive TUI, live quota & token monitoring, and isolated Anthropic & OpenAI loopback HTTP APIs.",
+  "version": "0.2.0",
+  "description": "Standalone, zero-dependency multi-provider CLI dock (Claude Code, OpenAI Codex, Google Antigravity) with interactive TUI, live quota & token monitoring, quota-aware failover, native OS daemon, and isolated Anthropic & OpenAI loopback HTTP APIs for macOS, Linux, and Windows.",
   "license": "MIT",
   "type": "module",
   "main": "./src/index.ts",
@@ -13,7 +13,8 @@
   },
   "os": [
     "darwin",
-    "linux"
+    "linux",
+    "win32"
   ],
   "cpu": [
     "arm64",
@@ -49,6 +50,10 @@
     "all": "node src/main.ts all",
     "monitor": "node src/main.ts monitor",
     "usage": "node src/main.ts usage",
+    "doctor": "node src/main.ts doctor",
+    "daemon": "node src/main.ts daemon",
+    "attach": "node src/main.ts attach",
+    "config": "node src/main.ts config",
     "start": "node src/main.ts",
     "start:compat": "CLIDOCK_PROFILE=compat node src/main.ts",
     "start:claude": "node src/main.ts claude",

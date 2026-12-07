@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
       - name: Checkout repository
@@ -38,10 +38,21 @@ jobs:
       - name: Verify release packaging dry-run
         run: npm run release -- patch --dry-run
 
-      - name: Test local-clone install.sh in isolated temp directories
+      - name: Test local-clone install.sh in isolated temp directories (POSIX)
+        if: runner.os != 'Windows'
         run: |
           TMP_BIN="$(mktemp -d)"
           TMP_HOME="$(mktemp -d)"
           ./install.sh --local --providers none --bin-dir "$TMP_BIN" --install-dir "$TMP_HOME" --no-modify-path
           "$TMP_BIN/clidock" --version
           rm -rf "$TMP_BIN" "$TMP_HOME"
+
+      - name: Test local-clone install.ps1 in isolated temp directories (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tmpBin = Join-Path $env:RUNNER_TEMP "clidock-win-bin"
+          $tmpHome = Join-Path $env:RUNNER_TEMP "clidock-win-home"
+          .\install.ps1 -Local -Providers none -BinDir $tmpBin -InstallDir $tmpHome -NoModifyPath -SkipTests
+          & (Join-Path $tmpBin "clidock.cmd") --version
+          Remove-Item -Recurse -Force $tmpBin, $tmpHome

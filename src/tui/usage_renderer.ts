@@ -1,4 +1,5 @@
 import type { AuthStatusResult } from "../auth_controller.ts";
+import { computeLoginExpiryInfo } from "../core/auth_expiry.ts";
 import { formatByteSize, type RequestLogEntry, type TelemetrySummary } from "../core/telemetry.ts";
 import type { QuotaBucketInfo, QuotaSnapshot } from "../engine.ts";
 import type { ModelDefinition } from "../model_catalog.ts";
@@ -309,8 +310,14 @@ export function renderUsageReport(
     const title = providerDisplayName(item.provider);
     const ver = item.binaryVersion ? ` ${c.gray}v${item.binaryVersion}${c.reset}` : "";
     const loggedIn = item.auth?.loggedIn ?? Boolean(item.quota);
+    const expiry = loggedIn ? computeLoginExpiryInfo(item.auth?.loginExpiresAt) : null;
+    const expiryBadge = expiry?.warningText
+      ? expiry.expired
+        ? ` ${c.red}⚠ ${expiry.warningText}${c.reset}`
+        : ` ${c.yellow}⚠ ${expiry.warningText}${c.reset}`
+      : "";
     const authBadge = loggedIn
-      ? `${c.green}● signed in${c.reset}${item.auth?.subscriptionType ? ` ${c.dim}(${item.auth.subscriptionType})${c.reset}` : ""}${item.auth?.email ? ` ${c.gray}· ${item.auth.email}${c.reset}` : ""}`
+      ? `${c.green}● signed in${c.reset}${item.auth?.subscriptionType ? ` ${c.dim}(${item.auth.subscriptionType})${c.reset}` : ""}${item.auth?.email ? ` ${c.gray}· ${item.auth.email}${c.reset}` : ""}${expiryBadge}`
       : `${c.yellow}○ not signed in${c.reset} ${c.gray}(run /login ${item.provider})${c.reset}`;
     const urlPart = item.url ? `  ${c.gray}${item.url}${c.reset}` : "";
 
@@ -424,7 +431,11 @@ export function renderCollapsedLogLine(entry: RequestLogEntry, c: AnsiPalette, s
   const fastTag = entry.fastMode ? " · fast" : "";
   const webTag = entry.webSearch ? " · web" : "";
   const sessHit = entry.responseHeaders["X-CliDock-Session"] === "hit" ? " · cache:HIT" : "";
-  const metaBracket = modelTag ? `[${prov} · ${modelTag}${effortTag}${thinkTag}${fastTag}${webTag}${sessHit}]` : `[${prov}]`;
+  const failoverHeader = entry.responseHeaders["X-CliDock-Failover"];
+  const failoverTag = failoverHeader ? ` · ↪${failoverHeader}` : "";
+  const aliasHeader = entry.responseHeaders["X-CliDock-Alias"];
+  const aliasTag = aliasHeader ? ` · alias` : "";
+  const metaBracket = modelTag ? `[${prov} · ${modelTag}${effortTag}${thinkTag}${fastTag}${webTag}${sessHit}${failoverTag}${aliasTag}]` : `[${prov}]`;
 
   const dur = entry.status === "pending" ? "running…" : formatDurationCompact(entry.durationMs);
   const tokStr =
@@ -449,8 +460,11 @@ export function renderExpandedLogDetail(entry: RequestLogEntry, c: AnsiPalette):
     `${bar} ${c.dim}Protocol:${c.reset} ${entry.protocol}   ${c.dim}Provider:${c.reset} ${entry.routedProvider ? `${entry.provider} → ${entry.routedProvider}` : entry.provider}   ${c.dim}Model:${c.reset} ${entry.model ?? "-"} → ${c.bold}${entry.resolvedModel ?? entry.model ?? "-"}${c.reset}`,
   );
   const sessStatus = entry.responseHeaders["X-CliDock-Session"];
+  const failoverVal = entry.responseHeaders["X-CliDock-Failover"];
+  const actualModelVal = entry.responseHeaders["X-CliDock-Model-Actual"];
+  const aliasVal = entry.responseHeaders["X-CliDock-Alias"];
   out.push(
-    `${bar} ${c.dim}Controls:${c.reset} effort=${c.yellow}${entry.effort ?? "default"}${c.reset} · thinking=${entry.thinking ?? "default"} · fastMode=${entry.fastMode} · webSearch=${entry.webSearch} · stopReason=${entry.stopReason ?? "-"}${sessStatus ? ` · session=${sessStatus === "hit" ? `${c.green}HIT (reused warm session)${c.reset}` : "miss"}` : ""}`,
+    `${bar} ${c.dim}Controls:${c.reset} effort=${c.yellow}${entry.effort ?? "default"}${c.reset} · thinking=${entry.thinking ?? "default"} · fastMode=${entry.fastMode} · webSearch=${entry.webSearch} · stopReason=${entry.stopReason ?? "-"}${sessStatus ? ` · session=${sessStatus === "hit" ? `${c.green}HIT (reused warm session)${c.reset}` : "miss"}` : ""}${failoverVal ? ` · failover=${c.yellow}${failoverVal}${actualModelVal ? ` (${actualModelVal})` : ""}${c.reset}` : ""}${aliasVal ? ` · alias=${c.cyan}${aliasVal}${c.reset}` : ""}`,
   );
   out.push(
     `${bar} ${c.dim}Tokens:${c.reset} input=${c.cyan}${entry.usage.inputTokens}${c.reset} (uncached) · cached=${c.magenta}${entry.usage.cachedTokens}${c.reset} · output=${c.green}${entry.usage.outputTokens}${c.reset}${entry.usage.reasoningTokens > 0 ? ` (thinking=${entry.usage.reasoningTokens})` : ""} · total=${c.bold}${entry.usage.totalTokens}${c.reset}`,

@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -8,9 +10,39 @@ import {
   type CliDockConfig,
   type DockLogger,
   type DockProfile,
+  type MultiDockFailoverOptions,
   type ProviderId,
 } from "./index.ts";
+import { computeLoginExpiryInfo } from "./core/auth_expiry.ts";
+import {
+  extractPositionalPort,
+  formatPortInUseGuidance,
+  isPortInUseError,
+  parsePortNumber,
+  resolveMultiDockPorts,
+} from "./core/cli_ports.ts";
+import {
+  loadConfigFile,
+  resolveConfigFilePath,
+  writeStarterConfigFile,
+  type CliDockFileConfig,
+} from "./core/config_file.ts";
+import {
+  daemonStatus,
+  installDaemon,
+  readDaemonLogTail,
+  restartDaemon,
+  startDaemon,
+  stopDaemon,
+  uninstallDaemon,
+  type DaemonConfigInput,
+} from "./core/daemon.ts";
+import { renderDoctorReport, runDoctorDiagnostics } from "./core/doctor.ts";
+import { parseModelAliasesEnv } from "./core/model_aliases.ts";
+import type { UnifiedGatewayEngine } from "./core/multi_dock.ts";
+import { exeName, isWindows } from "./core/platform.ts";
 import { CLIDOCK_VERSION } from "./core/version.ts";
+import { runAttachInteractiveSession } from "./tui/attach_cli.ts";
 import {
   buildDirectIsolatedQuotaInputs,
   collectLiveMonitorSnapshot,
@@ -83,31 +115,106 @@ function isColorEnabled(args: readonly string[]): boolean {
   return Boolean(process.stdout.isTTY);
 }
 
+function getActiveClidockHome(): string | undefined {
+  const raw = readEnv("CLIDOCK_HOME");
+  return raw ? path.resolve(raw) : undefined;
+}
+
+function getEffectiveClidockHome(): string {
+  return getActiveClidockHome() ?? path.join(os.homedir(), ".clidock");
+}
+
+function loadActiveFileConfig(args: readonly string[] = []): { path: string; exists: boolean; config: CliDockFileConfig; error?: string } {
+  const explicitPath = getFlagValue(args, "--config") ?? readEnv("CLIDOCK_CONFIG");
+  const cfgPath = resolveConfigFilePath({
+    explicitPath,
+    clidockHome: getEffectiveClidockHome(),
+  });
+  return loadConfigFile(cfgPath);
+}
+
+function buildGatewayRoutingFromEnvAndFile(fileCfg: CliDockFileConfig): {
+  failover?: MultiDockFailoverOptions;
+  modelAliases?: Record<string, string>;
+  enableDefaultAliases: boolean;
+} {
+  const fallbackEnv = readEnv("CLIDOCK_FALLBACK");
+  const failoverEnabledEnv = readOptionalBoolEnv("CLIDOCK_FAILOVER_ENABLED");
+  const chains = fallbackEnv ?? fileCfg.failover?.chains;
+  const failoverEnabled =
+    failoverEnabledEnv !== undefined
+      ? failoverEnabledEnv
+      : fallbackEnv !== undefined
+        ? true
+        : fileCfg.failover?.enabled === true;
+
+  const failover: MultiDockFailoverOptions | undefined =
+    chains && (typeof chains === "string" ? chains.trim().length > 0 : chains.length > 0)
+      ? {
+          enabled: failoverEnabled,
+          chains,
+          circuitBreakerThreshold:
+            readOptionalIntEnv("CLIDOCK_CIRCUIT_BREAKER_THRESHOLD") ?? fileCfg.failover?.circuitBreakerThreshold,
+          circuitBreakerCooldownSec:
+            readOptionalIntEnv("CLIDOCK_CIRCUIT_BREAKER_COOLDOWN_SEC") ?? fileCfg.failover?.circuitBreakerCooldownSec,
+          quotaExhaustedThreshold:
+            readOptionalFloatEnv("CLIDOCK_QUOTA_EXHAUSTED_THRESHOLD") ?? fileCfg.failover?.quotaExhaustedThreshold,
+        }
+      : undefined;
+
+  const envAliases = parseModelAliasesEnv(readEnv("CLIDOCK_MODEL_ALIASES"));
+  const mergedAliases: Record<string, string> = {
+    ...(fileCfg.modelAliases ?? {}),
+    ...envAliases,
+  };
+  const enableDefaultAliases =
+    readOptionalBoolEnv("CLIDOCK_ENABLE_DEFAULT_ALIASES") ?? fileCfg.enableDefaultAliases ?? true;
+
+  return {
+    failover,
+    modelAliases: Object.keys(mergedAliases).length > 0 ? mergedAliases : undefined,
+    enableDefaultAliases,
+  };
+}
+
 function buildProviderConfigFromEnv(
   provider: ProviderId,
   opts: {
     portOverride?: number;
     profileOverride?: DockProfile;
+    fileConfig?: CliDockFileConfig;
     logger?: DockLogger;
     telemetry?: TelemetryStore;
   } = {},
 ): CliDockConfig {
+  const fc = opts.fileConfig ?? {};
   const profileRaw = readEnv("CLIDOCK_PROFILE", "LAYER_PROFILE")?.trim().toLowerCase();
   const profile: DockProfile =
-    opts.profileOverride ?? (profileRaw === "strict" ? "strict" : profileRaw === "compat" ? "compat" : "compat");
+    opts.profileOverride ??
+    (profileRaw === "strict" ? "strict" : profileRaw === "compat" ? "compat" : fc.profile ?? "compat");
 
-  const clidockHome = readEnv("CLIDOCK_HOME") ? path.resolve(readEnv("CLIDOCK_HOME")!) : undefined;
+  const clidockHome = getActiveClidockHome();
   const stateRoot = path.resolve(
     readEnv("CLIDOCK_STATE_DIR", "LAYER_STATE_DIR") ??
       (clidockHome ? path.join(clidockHome, "state") : path.join(PROJECT_ROOT, ".state")),
   );
   const binDirOverride = readEnv("CLIDOCK_BIN_DIR") ?? (clidockHome ? path.join(clidockHome, "bin") : undefined);
-  const defaultBinFromDir = binDirOverride ? path.join(path.resolve(binDirOverride), provider) : undefined;
+  const defaultBinFromDir = binDirOverride ? path.join(path.resolve(binDirOverride), exeName(provider)) : undefined;
   const sessionModeRaw = readEnv("CLIDOCK_SESSION_MODE", "LAYER_SESSION_MODE")?.trim().toLowerCase();
-  const sessionMode = sessionModeRaw === "stateful" ? "stateful" : "stateless";
+  const sessionMode =
+    sessionModeRaw === "stateful"
+      ? "stateful"
+      : sessionModeRaw === "stateless"
+        ? "stateless"
+        : fc.sessionMode ?? "stateless";
 
   const mcpTransportRaw = readEnv("CLIDOCK_MCP_TRANSPORT", "LAYER_MCP_TRANSPORT")?.trim().toLowerCase();
-  const mcpTransport = mcpTransportRaw === "stdio" ? "stdio" : "http";
+  const mcpTransport =
+    mcpTransportRaw === "stdio"
+      ? "stdio"
+      : mcpTransportRaw === "http"
+        ? "http"
+        : fc.mcpTransport ?? "http";
 
   const corsRaw = readEnv("CLIDOCK_CORS_ORIGINS", "LAYER_CORS_ORIGINS");
   const corsOrigins = corsRaw
@@ -115,9 +222,10 @@ function buildProviderConfigFromEnv(
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean)
-    : [];
+    : [...(fc.corsOrigins ?? [])];
 
   const defaultPort = provider === "claude" ? 4141 : provider === "codex" ? 4142 : 4143;
+  const filePort = fc.ports?.[provider];
   const portEnv =
     provider === "claude"
       ? readOptionalIntEnv("CLIDOCK_CLAUDE_PORT", "CLIDOCK_PORT", "LAYER_PORT")
@@ -153,6 +261,10 @@ function buildProviderConfigFromEnv(
         ? path.join(stateRoot, "codex-workdir")
         : path.join(stateRoot, "agy-workdir");
 
+  const warmPoolEnv = readOptionalBoolEnv("CLIDOCK_CLAUDE_WARM_POOL");
+  const claudeWarmPool =
+    warmPoolEnv !== undefined ? warmPoolEnv : fc.claudeWarmPool;
+
   return {
     provider,
     profile,
@@ -162,37 +274,45 @@ function buildProviderConfigFromEnv(
     workdir: path.resolve(readEnv("CLIDOCK_WORKDIR", "LAYER_WORKDIR") ?? workdirDefault),
     tmpDir: path.resolve(readEnv("CLIDOCK_TMPDIR", "LAYER_TMPDIR") ?? path.join(stateRoot, "tmp")),
     baseEnv: process.env,
-    host: readEnv("CLIDOCK_HOST", "LAYER_HOST") ?? "127.0.0.1",
-    port: opts.portOverride ?? portEnv ?? defaultPort,
-    apiKey: readEnv("CLIDOCK_API_KEY", "LAYER_API_KEY"),
+    host: readEnv("CLIDOCK_HOST", "LAYER_HOST") ?? fc.host ?? "127.0.0.1",
+    port: opts.portOverride ?? portEnv ?? filePort ?? defaultPort,
+    apiKey: readEnv("CLIDOCK_API_KEY", "LAYER_API_KEY") ?? fc.apiKey,
     corsOrigins,
-    allowDesktopOrigins: readOptionalBoolEnv("CLIDOCK_ALLOW_DESKTOP_ORIGINS", "LAYER_ALLOW_DESKTOP_ORIGINS"),
-    allowIgnoredParams: readEnv("CLIDOCK_ALLOW_IGNORED_PARAMS", "LAYER_ALLOW_IGNORED_PARAMS"),
-    allowMultimodal: readOptionalBoolEnv("CLIDOCK_ALLOW_MULTIMODAL", "LAYER_ALLOW_MULTIMODAL"),
-    allowAssistantPrefill: readOptionalBoolEnv("CLIDOCK_ALLOW_ASSISTANT_PREFILL", "LAYER_ALLOW_ASSISTANT_PREFILL"),
-    enableWebTools: readOptionalBoolEnv("CLIDOCK_ENABLE_WEB_TOOLS", "LAYER_ENABLE_WEB_TOOLS"),
-    fastMode: readOptionalBoolEnv("CLIDOCK_FAST_MODE", "LAYER_FAST_MODE"),
+    allowDesktopOrigins:
+      readOptionalBoolEnv("CLIDOCK_ALLOW_DESKTOP_ORIGINS", "LAYER_ALLOW_DESKTOP_ORIGINS") ?? fc.allowDesktopOrigins,
+    allowIgnoredParams: readEnv("CLIDOCK_ALLOW_IGNORED_PARAMS", "LAYER_ALLOW_IGNORED_PARAMS") ?? fc.allowIgnoredParams,
+    allowMultimodal: readOptionalBoolEnv("CLIDOCK_ALLOW_MULTIMODAL", "LAYER_ALLOW_MULTIMODAL") ?? fc.allowMultimodal,
+    allowAssistantPrefill:
+      readOptionalBoolEnv("CLIDOCK_ALLOW_ASSISTANT_PREFILL", "LAYER_ALLOW_ASSISTANT_PREFILL") ??
+      fc.allowAssistantPrefill,
+    enableWebTools: readOptionalBoolEnv("CLIDOCK_ENABLE_WEB_TOOLS", "LAYER_ENABLE_WEB_TOOLS") ?? fc.enableWebTools,
+    fastMode: readOptionalBoolEnv("CLIDOCK_FAST_MODE", "LAYER_FAST_MODE") ?? fc.fastMode,
     fallbackModel: readEnv("CLIDOCK_FALLBACK_MODEL", "LAYER_FALLBACK_MODEL"),
     advisorModel: readEnv("CLIDOCK_ADVISOR_MODEL", "LAYER_ADVISOR_MODEL"),
     maxBudgetUsd: readOptionalFloatEnv("CLIDOCK_MAX_BUDGET_USD", "LAYER_MAX_BUDGET_USD"),
     taskBudgetTokens: readOptionalIntEnv("CLIDOCK_TASK_BUDGET_TOKENS", "LAYER_TASK_BUDGET_TOKENS"),
     agyAccount: readEnv("CLIDOCK_AGY_ACCOUNT"),
     mcpTransport,
-    maxConcurrent: readOptionalIntEnv("CLIDOCK_MAX_CONCURRENT", "LAYER_MAX_CONCURRENT"),
-    maxQueueSize: readOptionalIntEnv("CLIDOCK_MAX_QUEUE_SIZE", "LAYER_MAX_QUEUE_SIZE"),
-    queueTimeoutMs: readOptionalIntEnv("CLIDOCK_QUEUE_TIMEOUT_MS", "LAYER_QUEUE_TIMEOUT_MS"),
-    minRequestGapMs: readOptionalIntEnv("CLIDOCK_MIN_REQUEST_GAP_MS", "LAYER_MIN_REQUEST_GAP_MS"),
-    maxBodyBytes: readOptionalIntEnv("CLIDOCK_MAX_BODY_BYTES", "LAYER_MAX_BODY_BYTES"),
-    requestTimeoutMs: readOptionalIntEnv("CLIDOCK_REQUEST_TIMEOUT_MS", "LAYER_REQUEST_TIMEOUT_MS"),
-    ssePingIntervalMs: readOptionalIntEnv("CLIDOCK_SSE_PING_INTERVAL_MS", "LAYER_SSE_PING_INTERVAL_MS"),
+    claudeWarmPool,
+    maxConcurrent: readOptionalIntEnv("CLIDOCK_MAX_CONCURRENT", "LAYER_MAX_CONCURRENT") ?? fc.maxConcurrent,
+    maxQueueSize: readOptionalIntEnv("CLIDOCK_MAX_QUEUE_SIZE", "LAYER_MAX_QUEUE_SIZE") ?? fc.maxQueueSize,
+    queueTimeoutMs: readOptionalIntEnv("CLIDOCK_QUEUE_TIMEOUT_MS", "LAYER_QUEUE_TIMEOUT_MS") ?? fc.queueTimeoutMs,
+    minRequestGapMs: readOptionalIntEnv("CLIDOCK_MIN_REQUEST_GAP_MS", "LAYER_MIN_REQUEST_GAP_MS") ?? fc.minRequestGapMs,
+    maxBodyBytes: readOptionalIntEnv("CLIDOCK_MAX_BODY_BYTES", "LAYER_MAX_BODY_BYTES") ?? fc.maxBodyBytes,
+    requestTimeoutMs: readOptionalIntEnv("CLIDOCK_REQUEST_TIMEOUT_MS", "LAYER_REQUEST_TIMEOUT_MS") ?? fc.requestTimeoutMs,
+    ssePingIntervalMs:
+      readOptionalIntEnv("CLIDOCK_SSE_PING_INTERVAL_MS", "LAYER_SSE_PING_INTERVAL_MS") ?? fc.ssePingIntervalMs,
     sessionMode,
     sessionTtlSec: readOptionalIntEnv("CLIDOCK_SESSION_TTL_SEC", "LAYER_SESSION_TTL_SEC"),
     sessionMaxEntries: readOptionalIntEnv("CLIDOCK_SESSION_MAX_ENTRIES", "LAYER_SESSION_MAX_ENTRIES"),
     modelsFile: readEnv("CLIDOCK_MODELS_FILE", "LAYER_MODELS_FILE"),
     availableModelsCsv: readEnv("CLIDOCK_AVAILABLE_MODELS", "LAYER_AVAILABLE_MODELS"),
-    allowUnlistedModels: readOptionalBoolEnv("CLIDOCK_ALLOW_UNLISTED_MODELS", "LAYER_ALLOW_UNLISTED_MODELS"),
-    approxCountTokens: readOptionalBoolEnv("CLIDOCK_APPROX_COUNT_TOKENS", "LAYER_APPROX_COUNT_TOKENS"),
-    enableControlApi: readOptionalBoolEnv("CLIDOCK_ENABLE_CONTROL_API", "LAYER_ENABLE_CONTROL_API"),
+    allowUnlistedModels:
+      readOptionalBoolEnv("CLIDOCK_ALLOW_UNLISTED_MODELS", "LAYER_ALLOW_UNLISTED_MODELS") ?? fc.allowUnlistedModels,
+    approxCountTokens:
+      readOptionalBoolEnv("CLIDOCK_APPROX_COUNT_TOKENS", "LAYER_APPROX_COUNT_TOKENS") ?? fc.approxCountTokens,
+    enableControlApi:
+      readOptionalBoolEnv("CLIDOCK_ENABLE_CONTROL_API", "LAYER_ENABLE_CONTROL_API") ?? fc.enableControlApi,
     binaryWatchIntervalMs: readOptionalIntEnv("CLIDOCK_BINARY_WATCH_MS", "LAYER_BINARY_WATCH_MS") ?? 30_000,
     telemetry: opts.telemetry,
     logger: opts.logger ?? createJsonLogger(),
@@ -247,28 +367,70 @@ function runFetchBinariesSubprocess(args: string[]): Promise<{ exitCode: number;
 }
 
 function canSystemAutoOpenBrowser(): boolean {
-  if (process.platform === "darwin") return true;
+  if (process.platform === "darwin" || process.platform === "win32") return true;
   if (process.platform === "linux") {
     return Boolean(readEnv("DISPLAY", "WAYLAND_DISPLAY"));
   }
   return false;
 }
 
+function cliCmdPrefix(): string {
+  return Boolean(readEnv("CLIDOCK_HOME", "CLIDOCK_CLI_NAME")) ? "clidock" : isWindows() ? ".\\clidock.cmd" : "./clidock";
+}
+
+function probeIsCliDockOnPort(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const req = http.get({ host, port, path: "/", timeout: 600 }, (res) => {
+      let body = "";
+      res.on("data", (chunk: Buffer) => {
+        if (body.length < 4096) body += chunk.toString("utf8");
+      });
+      res.on("end", () => {
+        try {
+          const parsed = JSON.parse(body) as { name?: unknown };
+          resolve(parsed.name === "clidock");
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on("error", () => resolve(false));
+  });
+}
+
+function parseOptionalPortFlag(args: readonly string[], flag: string, aliasFlag?: string): number | undefined {
+  const raw = getFlagValue(args, flag) ?? (aliasFlag ? getFlagValue(args, aliasFlag) : undefined);
+  if (raw === undefined) return undefined;
+  const parsed = parsePortNumber(raw);
+  if (parsed === null) {
+    throw new Error(`Invalid port '${raw}' for ${flag}. Expected an integer between 1 and 65535.`);
+  }
+  return parsed;
+}
+
 function printHelp(enableColor: boolean): void {
   const c = createPalette(enableColor);
-  const cmd = Boolean(readEnv("CLIDOCK_HOME", "CLIDOCK_CLI_NAME")) ? "clidock" : "./clidock";
+  const cmd = cliCmdPrefix();
   console.log(`${c.bold}${c.cyan}CliDock v${CLIDOCK_VERSION}${c.reset} — Isolated Multi-Provider Subscription CLI Dock (Claude Code · Codex · Antigravity)
 
 ${c.bold}Quick Hosting Commands (Launches Interactive Terminal UI):${c.reset}
-  ${c.cyan}${cmd} claude${c.reset}               Host Claude Code on http://127.0.0.1:4141/v1
-  ${c.cyan}${cmd} codex${c.reset}                Host OpenAI Codex on http://127.0.0.1:4142/v1
-  ${c.cyan}${cmd} agy${c.reset}                  Host Google Antigravity on http://127.0.0.1:4143/v1
-  ${c.cyan}${cmd} all${c.reset}                  Host all 3 providers (:4141..:4143) + Unified Gateway (:4140)
-  ${c.gray}Add --headless or --json for non-interactive NDJSON log output; --port <n> to override port.${c.reset}
+  ${c.cyan}${cmd} claude [port]${c.reset}        Host Claude Code on http://127.0.0.1:4141/v1 (or custom port)
+  ${c.cyan}${cmd} codex [port]${c.reset}         Host OpenAI Codex on http://127.0.0.1:4142/v1 (or custom port)
+  ${c.cyan}${cmd} agy [port]${c.reset}           Host Google Antigravity on http://127.0.0.1:4143/v1 (or custom port)
+  ${c.cyan}${cmd} all [port]${c.reset}           Host all 3 providers (:4141..:4143) + Gateway (:4140, or <port>..+3)
+  ${c.gray}Add --headless or --json for non-interactive NDJSON log output; --port <n> or --config <path>.${c.reset}
 
-${c.bold}Live Monitoring & Quota Commands:${c.reset}
+${c.bold}Background Daemon, Live Monitoring & Diagnostics:${c.reset}
+  ${c.cyan}${cmd} daemon install|start|stop|restart|status|logs|uninstall${c.reset}
+  ${c.cyan}${cmd} attach [port]${c.reset}        Attach interactive TUI to a running background daemon
   ${c.cyan}${cmd} usage${c.reset}                Print exact live subscription quotas, reset timers & token usage
   ${c.cyan}${cmd} monitor${c.reset}              Live-refreshing terminal dashboard of quotas, tokens & HTTP requests
+  ${c.cyan}${cmd} doctor [--json]${c.reset}      Run full environment, isolation, binary, proxy & port diagnostics
+  ${c.cyan}${cmd} config init|show|path${c.reset} Manage persistent ~/.clidock/config.json (failover & aliases)
 
 ${c.bold}Isolated Account, Binary & Release Management:${c.reset}
   ${c.cyan}${cmd} login [claude|codex|agy] [--device-auth]${c.reset}
@@ -279,7 +441,7 @@ ${c.bold}Isolated Account, Binary & Release Management:${c.reset}
   ${c.cyan}${cmd} uninstall [--purge-state]${c.reset}
 
 ${c.bold}Interactive Slash Commands Inside Hosted Terminal:${c.reset}
-  ${c.cyan}/usage${c.reset} · ${c.cyan}/logs${c.reset} · ${c.cyan}/open <#>${c.reset} · ${c.cyan}/models${c.reset} · ${c.cyan}/login${c.reset} · ${c.cyan}/logout${c.reset} · ${c.cyan}/status${c.reset} · ${c.cyan}/update${c.reset} · ${c.cyan}/clear${c.reset} · ${c.cyan}/quit${c.reset}`);
+  ${c.cyan}/usage${c.reset} · ${c.cyan}/logs${c.reset} · ${c.cyan}/open <#>${c.reset} · ${c.cyan}/models${c.reset} · ${c.cyan}/reload${c.reset} · ${c.cyan}/login${c.reset} · ${c.cyan}/logout${c.reset} · ${c.cyan}/status${c.reset} · ${c.cyan}/update${c.reset} · ${c.cyan}/clear${c.reset} · ${c.cyan}/quit${c.reset}`);
 }
 
 async function handleAuthCli(subArgs: string[]): Promise<number> {
@@ -317,6 +479,7 @@ async function handleAuthCli(subArgs: string[]): Promise<number> {
         const st = await dock.auth.status();
         const quota = st.loggedIn ? await dock.refreshQuota().catch(() => null) : null;
         if (st.loggedIn) anyLoggedIn = true;
+        const expInfo = st.loggedIn ? computeLoginExpiryInfo(st.loginExpiresAt) : null;
         summary[p] = {
           binaryVersion: snap.binaryVersion,
           versionState: snap.versionState,
@@ -324,6 +487,8 @@ async function handleAuthCli(subArgs: string[]): Promise<number> {
           authMethod: st.authMethod,
           email: st.email,
           subscriptionType: st.subscriptionType,
+          loginExpiresAt: st.loginExpiresAt,
+          ...(expInfo?.warningText ? { loginExpiryWarning: expInfo.warningText } : {}),
           configDirectory: st.configDirectory,
           quota,
         };
@@ -482,7 +647,23 @@ async function handleMonitorOrUsageCli(mode: "usage" | "monitor", subArgs: strin
   return 0;
 }
 
-async function runServerCli(subArgs: string[], defaultProviders: ProviderId[] = ["claude"]): Promise<void> {
+async function runServerCli(
+  rawSubArgs: string[],
+  defaultProviders: ProviderId[] = ["claude"],
+  cliTargetLabel?: ProviderId | "all",
+): Promise<void> {
+  const usageTarget = cliTargetLabel ?? (defaultProviders.length === 1 ? defaultProviders[0] : "all");
+  const posPortRes = extractPositionalPort(rawSubArgs, `${cliCmdPrefix()} ${usageTarget} [port]`);
+  if (posPortRes.error) {
+    console.error(posPortRes.error);
+    process.exit(2);
+  }
+  const subArgs = posPortRes.remainingArgs;
+  const positionalPort = posPortRes.port;
+
+  const loadedCfg = loadActiveFileConfig(subArgs);
+  const fileConfig = loadedCfg.config;
+
   const headless =
     subArgs.includes("--headless") ||
     subArgs.includes("--json") ||
@@ -492,23 +673,27 @@ async function runServerCli(subArgs: string[], defaultProviders: ProviderId[] = 
 
   const enableColor = isColorEnabled(subArgs);
   const logger = headless ? createJsonLogger() : createSilentLogger();
+  if (loadedCfg.error) {
+    logger.warn("config_load_error", { path: loadedCfg.path, error: loadedCfg.error });
+  }
   const sharedTelemetry = new TelemetryStore();
 
   const provRaw =
     getFlagValue(subArgs, "--provider") ??
     getFlagValue(subArgs, "--providers") ??
     readEnv("CLIDOCK_PROVIDERS", "CLIDOCK_PROVIDER");
-  const providers = parseProvidersOption(provRaw, defaultProviders);
+  const providers = parseProvidersOption(provRaw, fileConfig.providers ?? defaultProviders);
 
   const profileFlag = getFlagValue(subArgs, "--profile")?.trim().toLowerCase();
   const profileOverride: DockProfile | undefined =
     profileFlag === "compat" ? "compat" : profileFlag === "strict" ? "strict" : undefined;
 
-  const portFlag = getFlagValue(subArgs, "--port");
-  const singlePortOverride = portFlag ? Number.parseInt(portFlag, 10) : undefined;
+  const explicitPortFlag = parseOptionalPortFlag(subArgs, "--port", "-p");
+  const singlePortOverride = explicitPortFlag ?? positionalPort;
   const enableGatewayFlag =
     subArgs.includes("--gateway") ||
     readOptionalBoolEnv("CLIDOCK_ENABLE_GATEWAY") === true ||
+    fileConfig.enableGateway === true ||
     (providers.length > 1 && !subArgs.includes("--no-gateway"));
 
   const onUpdateBinaries = async (checkOnly: boolean): Promise<string> => {
@@ -522,13 +707,57 @@ async function runServerCli(subArgs: string[], defaultProviders: ProviderId[] = 
     const config = buildProviderConfigFromEnv(p, {
       portOverride: singlePortOverride,
       profileOverride,
+      fileConfig,
       logger,
       telemetry: sharedTelemetry,
     });
     const dock = createCliDock(config);
 
     const snap = await dock.init();
-    const listenInfo = await dock.listen();
+    let listenInfo;
+    try {
+      listenInfo = await dock.listen();
+    } catch (err) {
+      await dock.close().catch(() => {});
+      const inUse = isPortInUseError(err, config.host ?? "127.0.0.1", config.port);
+      if (inUse) {
+        const isCliDock = await probeIsCliDockOnPort(inUse.host, inUse.port);
+        console.error(
+          formatPortInUseGuidance({
+            host: inUse.host,
+            port: inUse.port,
+            target: p,
+            isCliDockRunning: isCliDock,
+            cmdPrefix: cliCmdPrefix(),
+          }),
+        );
+        process.exit(1);
+      }
+      throw err;
+    }
+
+    const reloadSingle = async (): Promise<string> => {
+      const nextLoaded = loadActiveFileConfig(subArgs);
+      if (nextLoaded.error) return nextLoaded.error;
+      const nc = nextLoaded.config;
+      dock.updateConfig({
+        maxConcurrent: nc.maxConcurrent,
+        maxQueueSize: nc.maxQueueSize,
+        minRequestGapMs: nc.minRequestGapMs,
+        allowIgnoredParams: nc.allowIgnoredParams,
+        allowUnlistedModels: nc.allowUnlistedModels,
+        approxCountTokens: nc.approxCountTokens,
+        allowAssistantPrefill: nc.allowAssistantPrefill,
+        enableWebTools: nc.enableWebTools,
+        fastMode: nc.fastMode,
+      });
+      return `Reloaded ${nextLoaded.path} for ${p}.`;
+    };
+    if (!isWindows()) {
+      process.on("SIGHUP", () => {
+        void reloadSingle().then((msg) => logger.info("config_reloaded", { message: msg }));
+      });
+    }
 
     let shuttingDown = false;
     const shutdown = async (signal: string): Promise<void> => {
@@ -553,6 +782,7 @@ async function runServerCli(subArgs: string[], defaultProviders: ProviderId[] = 
         enableColor,
         canAutoOpenBrowser: canSystemAutoOpenBrowser(),
         onUpdateBinaries,
+        onReloadConfig: reloadSingle,
         onShutdown: () => shutdown("TUI_EXIT"),
       });
       process.on("SIGTERM", () => void shutdown("SIGTERM"));
@@ -579,33 +809,45 @@ async function runServerCli(subArgs: string[], defaultProviders: ProviderId[] = 
     return;
   }
 
-  // Multi-port coordinated hosting (`clidock all` / `start:all`)
-  const claudePort = Number.parseInt(getFlagValue(subArgs, "--claude-port") ?? "", 10);
-  const codexPort = Number.parseInt(getFlagValue(subArgs, "--codex-port") ?? "", 10);
-  const agyPort = Number.parseInt(getFlagValue(subArgs, "--agy-port") ?? "", 10);
-  const gatewayPort =
-    Number.parseInt(getFlagValue(subArgs, "--gateway-port") ?? "", 10) ||
-    readOptionalIntEnv("CLIDOCK_GATEWAY_PORT") ||
-    4140;
+  // Multi-port coordinated hosting (`clidock all [port]` / `start:all`)
+  const resolvedPorts = resolveMultiDockPorts({
+    basePort: explicitPortFlag ?? positionalPort,
+    gatewayPortFlag: parseOptionalPortFlag(subArgs, "--gateway-port"),
+    claudePortFlag: parseOptionalPortFlag(subArgs, "--claude-port"),
+    codexPortFlag: parseOptionalPortFlag(subArgs, "--codex-port"),
+    agyPortFlag: parseOptionalPortFlag(subArgs, "--agy-port"),
+    envGatewayPort: readOptionalIntEnv("CLIDOCK_GATEWAY_PORT"),
+    envClaudePort: readOptionalIntEnv("CLIDOCK_CLAUDE_PORT", "CLIDOCK_PORT", "LAYER_PORT"),
+    envCodexPort: readOptionalIntEnv("CLIDOCK_CODEX_PORT", "CLIDOCK_PORT"),
+    envAgyPort: readOptionalIntEnv("CLIDOCK_AGY_PORT", "CLIDOCK_PORT"),
+    fileGatewayPort: fileConfig.gatewayPort,
+    filePorts: fileConfig.ports,
+  });
+  const gatewayPort = resolvedPorts.gatewayPort;
 
   const claudeCfg = buildProviderConfigFromEnv("claude", {
-    portOverride: Number.isFinite(claudePort) ? claudePort : undefined,
+    portOverride: resolvedPorts.providerPorts.claude,
     profileOverride,
+    fileConfig,
     logger,
     telemetry: sharedTelemetry,
   });
   const codexCfg = buildProviderConfigFromEnv("codex", {
-    portOverride: Number.isFinite(codexPort) ? codexPort : undefined,
+    portOverride: resolvedPorts.providerPorts.codex,
     profileOverride,
+    fileConfig,
     logger,
     telemetry: sharedTelemetry,
   });
   const agyCfg = buildProviderConfigFromEnv("agy", {
-    portOverride: Number.isFinite(agyPort) ? agyPort : undefined,
+    portOverride: resolvedPorts.providerPorts.agy,
     profileOverride,
+    fileConfig,
     logger,
     telemetry: sharedTelemetry,
   });
+
+  const gwRouting = buildGatewayRoutingFromEnvAndFile(fileConfig);
 
   const multi = createMultiDock({
     providers,
@@ -618,6 +860,9 @@ async function runServerCli(subArgs: string[], defaultProviders: ProviderId[] = 
     enableControlApi: claudeCfg.enableControlApi,
     enableGateway: enableGatewayFlag,
     gatewayPort,
+    failover: gwRouting.failover,
+    modelAliases: gwRouting.modelAliases,
+    enableDefaultAliases: gwRouting.enableDefaultAliases,
     claude: claudeCfg,
     codex: codexCfg,
     agy: agyCfg,
@@ -626,7 +871,61 @@ async function runServerCli(subArgs: string[], defaultProviders: ProviderId[] = 
   });
 
   const snaps = await multi.initAll();
-  const listenRes = await multi.listenAll();
+  let listenRes;
+  try {
+    listenRes = await multi.listenAll();
+  } catch (err) {
+    await multi.closeAll().catch(() => {});
+    const inUse = isPortInUseError(err, claudeCfg.host ?? "127.0.0.1", gatewayPort);
+    if (inUse) {
+      const isCliDock = await probeIsCliDockOnPort(inUse.host, inUse.port);
+      console.error(
+        formatPortInUseGuidance({
+          host: inUse.host,
+          port: inUse.port,
+          target: "all",
+          isCliDockRunning: isCliDock,
+          cmdPrefix: cliCmdPrefix(),
+        }),
+      );
+      process.exit(1);
+    }
+    throw err;
+  }
+
+  const reloadMulti = async (): Promise<string> => {
+    const nextLoaded = loadActiveFileConfig(subArgs);
+    if (nextLoaded.error) return nextLoaded.error;
+    const nc = nextLoaded.config;
+    for (const d of multi.docks.values()) {
+      d.updateConfig({
+        maxConcurrent: nc.maxConcurrent,
+        maxQueueSize: nc.maxQueueSize,
+        minRequestGapMs: nc.minRequestGapMs,
+        allowIgnoredParams: nc.allowIgnoredParams,
+        allowUnlistedModels: nc.allowUnlistedModels,
+        approxCountTokens: nc.approxCountTokens,
+        allowAssistantPrefill: nc.allowAssistantPrefill,
+        enableWebTools: nc.enableWebTools,
+        fastMode: nc.fastMode,
+      });
+    }
+    if (multi.gateway) {
+      const nextGw = buildGatewayRoutingFromEnvAndFile(nc);
+      (multi.gateway.engine as UnifiedGatewayEngine).updateGatewayRouting({
+        failover: nextGw.failover ?? { enabled: false, chains: [] },
+        modelAliases: nextGw.modelAliases ?? {},
+        enableDefaultAliases: nextGw.enableDefaultAliases,
+      });
+    }
+    return `Reloaded ${nextLoaded.path} (failover, aliases & runtime limits).`;
+  };
+
+  if (!isWindows()) {
+    process.on("SIGHUP", () => {
+      void reloadMulti().then((msg) => logger.info("config_reloaded", { message: msg }));
+    });
+  }
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -664,6 +963,7 @@ async function runServerCli(subArgs: string[], defaultProviders: ProviderId[] = 
       enableColor,
       canAutoOpenBrowser: canSystemAutoOpenBrowser(),
       onUpdateBinaries,
+      onReloadConfig: reloadMulti,
       onShutdown: () => shutdown("TUI_EXIT"),
     });
     process.on("SIGTERM", () => void shutdown("SIGTERM"));
@@ -682,6 +982,141 @@ async function runServerCli(subArgs: string[], defaultProviders: ProviderId[] = 
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 }
 
+async function handleDoctorCli(subArgs: string[]): Promise<number> {
+  const enableColor = isColorEnabled(subArgs);
+  const jsonOut = subArgs.includes("--json");
+  const redactEmails = !subArgs.includes("--show-email");
+  const loadedCfg = loadActiveFileConfig(subArgs);
+  const clidockHome = getActiveClidockHome();
+  const stateRoot = path.resolve(
+    readEnv("CLIDOCK_STATE_DIR", "LAYER_STATE_DIR") ??
+      (clidockHome ? path.join(clidockHome, "state") : path.join(PROJECT_ROOT, ".state")),
+  );
+
+  const providersList: ProviderId[] = ["claude", "codex", "agy"];
+  const providerSpecs = providersList.map((id) => {
+    const cfg = buildProviderConfigFromEnv(id, { fileConfig: loadedCfg.config, logger: createSilentLogger() });
+    return {
+      id,
+      binaryPath: cfg.binaryPath ?? path.join(PROJECT_ROOT, "bin", exeName(id)),
+      configDir: cfg.configDir ?? path.join(stateRoot, `${id}-home`),
+      createDock: () => createCliDock({ ...cfg, binaryWatchIntervalMs: 0 }),
+    };
+  });
+
+  const gatewayPort = readOptionalIntEnv("CLIDOCK_GATEWAY_PORT") ?? loadedCfg.config.gatewayPort ?? 4140;
+  const ports = [
+    gatewayPort,
+    loadedCfg.config.ports?.claude ?? 4141,
+    loadedCfg.config.ports?.codex ?? 4142,
+    loadedCfg.config.ports?.agy ?? 4143,
+  ];
+
+  const report = await runDoctorDiagnostics({
+    configPath: loadedCfg.path,
+    stateRoot,
+    host: readEnv("CLIDOCK_HOST", "LAYER_HOST") ?? loadedCfg.config.host ?? "127.0.0.1",
+    ports,
+    envMap: process.env,
+    providers: providerSpecs,
+    redactEmails,
+  });
+
+  if (jsonOut) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(renderDoctorReport(report, enableColor));
+  }
+  return report.overall === "fail" ? 1 : 0;
+}
+
+async function handleConfigCli(subArgs: string[]): Promise<number> {
+  const action = (subArgs[0] ?? "show").toLowerCase();
+  const loaded = loadActiveFileConfig(subArgs);
+
+  if (action === "path") {
+    console.log(loaded.path);
+    return 0;
+  }
+  if (action === "init") {
+    const overwrite = subArgs.includes("--force") || subArgs.includes("--overwrite");
+    const res = writeStarterConfigFile(loaded.path, overwrite);
+    console.log(
+      JSON.stringify(
+        {
+          path: res.path,
+          created: res.created,
+          message: res.created
+            ? `Created starter config at ${res.path}. Edit failover chains or modelAliases, then run /reload or restart CliDock.`
+            : `Config file already exists at ${res.path}. Pass --force to overwrite.`,
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+  if (action === "show") {
+    console.log(JSON.stringify(loaded, null, 2));
+    return loaded.error ? 1 : 0;
+  }
+  console.error(`Unknown config action '${action}'. Expected init | show | path.`);
+  return 2;
+}
+
+async function handleDaemonCli(subArgs: string[]): Promise<number> {
+  const action = (subArgs[0] ?? "status").toLowerCase();
+  const jsonOut = subArgs.includes("--json");
+  const loadedCfg = loadActiveFileConfig(subArgs);
+
+  const daemonInput: DaemonConfigInput = {
+    nodePath: process.execPath,
+    mainScriptPath: path.join(PROJECT_ROOT, "src", "main.ts"),
+    clidockHome: getEffectiveClidockHome(),
+    host: readEnv("CLIDOCK_HOST", "LAYER_HOST") ?? loadedCfg.config.host ?? "127.0.0.1",
+    gatewayPort:
+      Number.parseInt(getFlagValue(subArgs, "--gateway-port") ?? "", 10) ||
+      readOptionalIntEnv("CLIDOCK_GATEWAY_PORT") ||
+      loadedCfg.config.gatewayPort ||
+      4140,
+    providers: getFlagValue(subArgs, "--providers") ?? readEnv("CLIDOCK_PROVIDERS"),
+    configPath: loadedCfg.exists ? loadedCfg.path : undefined,
+    extraEnv: process.env,
+  };
+
+  if (action === "logs") {
+    const lines = Number.parseInt(getFlagValue(subArgs, "--lines") ?? "40", 10) || 40;
+    const tail = readDaemonLogTail(daemonInput, lines);
+    if (jsonOut) {
+      console.log(JSON.stringify(tail, null, 2));
+    } else {
+      console.log(`=== stdout (${tail.paths.out}) ===\n${tail.outTail || "(empty)"}\n`);
+      console.log(`=== stderr (${tail.paths.err}) ===\n${tail.errTail || "(empty)"}`);
+    }
+    return 0;
+  }
+
+  let res;
+  if (action === "install") res = await installDaemon(daemonInput);
+  else if (action === "start") res = await startDaemon(daemonInput);
+  else if (action === "stop") res = await stopDaemon(daemonInput);
+  else if (action === "restart") res = await restartDaemon(daemonInput);
+  else if (action === "uninstall" || action === "remove") res = await uninstallDaemon(daemonInput);
+  else if (action === "status") res = await daemonStatus(daemonInput);
+  else {
+    console.error(`Unknown daemon action '${action}'. Expected install | start | stop | restart | status | logs | uninstall.`);
+    return 2;
+  }
+
+  if (jsonOut) {
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    console.log(res.message);
+    if (res.detail && !res.ok) console.error(res.detail);
+  }
+  return res.ok ? 0 : 1;
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const first = argv[0]?.toLowerCase();
@@ -696,13 +1131,46 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Direct provider shortcut commands: `clidock claude`, `clidock codex`, `clidock agy`, `clidock all`
+  if (first === "doctor" || first === "diag" || first === "diagnose") {
+    const code = await handleDoctorCli(argv.slice(1));
+    process.exit(code);
+  }
+
+  if (first === "config") {
+    const code = await handleConfigCli(argv.slice(1));
+    process.exit(code);
+  }
+
+  if (first === "daemon" || first === "service") {
+    const code = await handleDaemonCli(argv.slice(1));
+    process.exit(code);
+  }
+
+  if (first === "attach") {
+    const attachSubArgs = argv.slice(1);
+    const posPort = extractPositionalPort(attachSubArgs, `${cliCmdPrefix()} attach [port]`);
+    if (posPort.error) {
+      console.error(posPort.error);
+      process.exit(2);
+    }
+    const portArg = parseOptionalPortFlag(posPort.remainingArgs, "--port", "-p") ?? posPort.port;
+    const loadedCfg = loadActiveFileConfig(posPort.remainingArgs);
+    const code = await runAttachInteractiveSession({
+      host: readEnv("CLIDOCK_HOST", "LAYER_HOST") ?? loadedCfg.config.host ?? "127.0.0.1",
+      port: portArg,
+      apiKey: readEnv("CLIDOCK_API_KEY", "LAYER_API_KEY") ?? loadedCfg.config.apiKey,
+      enableColor: isColorEnabled(posPort.remainingArgs),
+    });
+    process.exit(code);
+  }
+
+  // Direct provider shortcut commands: `clidock claude [port]`, `clidock codex [port]`, `clidock agy [port]`, `clidock all [port]`
   if (first === "claude" || first === "codex" || first === "agy") {
-    await runServerCli(argv.slice(1), [first]);
+    await runServerCli(argv.slice(1), [first], first);
     return;
   }
   if (first === "all") {
-    await runServerCli(["--gateway", ...argv.slice(1)], ["claude", "codex", "agy"]);
+    await runServerCli(["--gateway", ...argv.slice(1)], ["claude", "codex", "agy"], "all");
     return;
   }
 

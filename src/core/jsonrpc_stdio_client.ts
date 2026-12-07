@@ -2,6 +2,7 @@ import { spawn, type ChildProcessByStdio } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
+import { childSpawnDefaults, killProcessTree, resolveSpawnCommand } from "./platform.ts";
 
 export class JsonRpcRemoteError extends Error {
   public readonly code: number;
@@ -46,16 +47,7 @@ interface PendingRpc {
 }
 
 function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
-  if (!pid || pid <= 0) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // already exited
-    }
-  }
+  killProcessTree(pid, signal);
 }
 
 /**
@@ -137,10 +129,11 @@ export class JsonRpcStdioClient {
     const resolvedBin = path.resolve(this.opts.binaryPath);
     const resolvedCwd = path.resolve(this.opts.cwd);
 
-    const child = spawn(resolvedBin, [...this.opts.args], {
+    const cmd = resolveSpawnCommand(resolvedBin, this.opts.args);
+    const child = spawn(cmd.command, cmd.args, {
       cwd: resolvedCwd,
       env: this.opts.env,
-      detached: true,
+      ...childSpawnDefaults(true),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child = child;

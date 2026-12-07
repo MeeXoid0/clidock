@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { chmodIfPosix, defaultSystemPath } from "./core/platform.ts";
+import { applyLoopbackNoProxy } from "./core/proxy_env.ts";
 import { ensureIsolatedGitBarrier } from "./core/warm_session_pool.ts";
 import {
   getEnvPolicy,
@@ -54,17 +56,14 @@ export function ensureIsolatedDirectories(paths: IsolatedPaths): IsolatedPaths {
   const resolvedTmpDir = path.resolve(paths.tmpDir);
 
   const stateParent = path.dirname(resolvedConfigDir);
-  if (fs.existsSync(stateParent) && path.basename(stateParent) === ".state") {
-    try {
-      fs.chmodSync(stateParent, 0o700);
-    } catch {
-      // ignore if parent permissions cannot be modified
-    }
+  const parentBase = path.basename(stateParent);
+  if (fs.existsSync(stateParent) && (parentBase === ".state" || parentBase === "state")) {
+    chmodIfPosix(stateParent, 0o700);
   }
 
   for (const dir of [resolvedConfigDir, resolvedWorkdir, resolvedTmpDir]) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.chmodSync(dir, 0o700);
+    chmodIfPosix(dir, 0o700);
   }
   ensureIsolatedGitBarrier(resolvedWorkdir);
 
@@ -113,11 +112,10 @@ export function buildChildEnv(options: BuildChildEnvOptions): NodeJS.ProcessEnv 
   const policy = getEnvPolicy();
   const scrubLower = new Set(policy.scrub.map((k) => k.toLowerCase()));
 
-  const nodeBinDir = path.dirname(process.execPath);
   const source: Record<string, string | undefined> = options.baseEnv ?? {
     HOME: os.homedir(),
     USER: os.userInfo().username,
-    PATH: `${nodeBinDir}:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin`,
+    PATH: defaultSystemPath(),
   };
 
   const env: NodeJS.ProcessEnv = {};
@@ -133,8 +131,9 @@ export function buildChildEnv(options: BuildChildEnvOptions): NodeJS.ProcessEnv 
 
   env[policy.configDirVar] = isoCheck.resolved;
   env.TMPDIR = path.resolve(options.tmpDir);
-  env.NO_PROXY = env.NO_PROXY ? `${env.NO_PROXY},127.0.0.1,localhost` : "127.0.0.1,localhost";
-  env.no_proxy = env.NO_PROXY;
+  env.TMP = env.TMPDIR;
+  env.TEMP = env.TMPDIR;
+  applyLoopbackNoProxy(env);
 
   if (options.customHeaders && Object.keys(options.customHeaders).length > 0) {
     const pairs = validateCustomHeaders(options.customHeaders);

@@ -13,6 +13,10 @@ while [ -L "$SOURCE_PATH" ]; do
 done
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE_PATH")" && pwd)
 
+if [ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}${ALL_PROXY:-}${http_proxy:-}${https_proxy:-}${all_proxy:-}" ]; then
+  export NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}"
+fi
+
 if [ -n "${CLIDOCK_NODE_BIN:-}" ] && [ -x "${CLIDOCK_NODE_BIN}" ]; then
   exec "$CLIDOCK_NODE_BIN" "$SCRIPT_DIR/src/main.ts" "$@"
 fi

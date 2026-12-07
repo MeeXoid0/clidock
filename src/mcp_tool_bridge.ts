@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { normalizeToolInputSchema } from "./core/schema_normalizer.ts";
 import { CLIDOCK_VERSION } from "./core/version.ts";
 import { buildInlineHttpMcpConfigJson, getMcpProtocolConfig } from "./version_adapter.ts";
 
@@ -79,12 +80,13 @@ export function buildToolAliasMap(tools: readonly CallerToolDefinition[]): ToolA
     toExposedFullName.set(tool.name, exposedFullName);
     toOriginalName.set(exposedFullName, tool.name);
 
+    const normSchema = normalizeToolInputSchema(tool.input_schema ?? { type: "object", properties: {} });
     exposedTools.push({
       alias,
       exposedFullName,
       originalName: tool.name,
       description: tool.description ?? "",
-      inputSchema: tool.input_schema ?? { type: "object", properties: {} },
+      inputSchema: normSchema.schema,
     });
   }
 

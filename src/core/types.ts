@@ -96,6 +96,7 @@ export interface CliDockConfig {
   maxBudgetUsd?: number;
   taskBudgetTokens?: number;
   mcpTransport?: "http" | "stdio";
+  claudeWarmPool?: boolean | { enabled?: boolean; maxWorkers?: number; ttlSec?: number };
   codexTransport?: "app-server" | "exec";
   agyTransport?: "acp" | "print";
   agyAccount?: string;

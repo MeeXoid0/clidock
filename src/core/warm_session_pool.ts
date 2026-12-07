@@ -3,10 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AnthropicContentBlock } from "../prompt_mapper.ts";
 
+export type WarmPoolContentBlock = AnthropicContentBlock;
+
 export interface WarmPoolMessage {
   role: "user" | "assistant";
-  blocks?: readonly AnthropicContentBlock[];
-  content?: string | readonly AnthropicContentBlock[];
+  blocks?: readonly WarmPoolContentBlock[];
+  content?: string | readonly WarmPoolContentBlock[];
 }
 
 /**
@@ -128,12 +130,17 @@ export function computeConversationPrefixHash(messages: readonly WarmPoolMessage
   return computeCanonicalHash(messages.map((m) => canonicalizeMessageForPrefix(m)));
 }
 
-function isPureUserTurnMessages(deltaMessages: readonly WarmPoolMessage[]): boolean {
+function isDeltaUserTurnMessages(
+  deltaMessages: readonly WarmPoolMessage[],
+  allowToolResultDelta: boolean,
+): boolean {
   if (deltaMessages.length === 0) return false;
   for (const m of deltaMessages) {
     if (m.role !== "user") return false;
-    for (const blk of getMessageBlocks(m)) {
-      if (blk.type === "tool_result") return false;
+    if (!allowToolResultDelta) {
+      for (const blk of getMessageBlocks(m)) {
+        if (blk.type === "tool_result") return false;
+      }
     }
   }
   return true;
@@ -185,7 +192,8 @@ export class WarmSessionPool<TPayload> {
   public checkoutMatchingPrefix<TMsg extends WarmPoolMessage>(opts: {
     configHash: string;
     incomingMessages: readonly TMsg[];
-  }): { entry: WarmSessionEntry<TPayload>; deltaMessages: TMsg[] } | null {
+    allowToolResultDelta?: boolean;
+  }): { entry: WarmSessionEntry<TPayload>; deltaMessages: TMsg[]; hasToolResultDelta: boolean } | null {
     const now = Date.now();
     this.sweepExpired(now);
 
@@ -199,10 +207,11 @@ export class WarmSessionPool<TPayload> {
 
     if (candidates.length === 0) return null;
 
+    const allowToolResultDelta = opts.allowToolResultDelta === true;
     const prefixHashCache = new Map<number, string>();
     for (const cand of candidates) {
       const delta = msgs.slice(cand.messageCount);
-      if (!isPureUserTurnMessages(delta)) continue;
+      if (!isDeltaUserTurnMessages(delta, allowToolResultDelta)) continue;
 
       let pHash = prefixHashCache.get(cand.messageCount);
       if (!pHash) {
@@ -212,20 +221,24 @@ export class WarmSessionPool<TPayload> {
       if (pHash === cand.historyHash) {
         this.idleById.delete(cand.id);
         cand.lastUsedAtMs = now;
-        return { entry: cand, deltaMessages: [...delta] };
+        const hasToolResultDelta = delta.some((m) => getMessageBlocks(m).some((b) => b.type === "tool_result"));
+        return { entry: cand, deltaMessages: [...delta], hasToolResultDelta };
       }
     }
     return null;
   }
 
   /**
-   * Checks a completed `end_turn` session into the warm pool with its updated history hash.
+   * Checks a completed turn session into the warm pool with its updated history hash.
+   * Supports both plain assistant text replies and structured assistant content blocks
+   * (including `tool_use` blocks so subsequent agentic `tool_result` turns match seamlessly).
    */
   public checkin(opts: {
     id: string;
     configHash: string;
     requestMessages: readonly WarmPoolMessage[];
-    assistantText: string;
+    assistantText?: string;
+    assistantBlocks?: readonly WarmPoolContentBlock[];
     payload: TPayload;
     onDispose: () => void;
   }): void {
@@ -237,11 +250,16 @@ export class WarmSessionPool<TPayload> {
       this.idleById.delete(opts.id);
     }
 
+    const assistantBlocks: WarmPoolContentBlock[] =
+      opts.assistantBlocks && opts.assistantBlocks.length > 0
+        ? [...opts.assistantBlocks]
+        : [{ type: "text", text: opts.assistantText ?? "" }];
+
     const fullConversation: WarmPoolMessage[] = [
       ...opts.requestMessages,
       {
         role: "assistant",
-        blocks: [{ type: "text", text: opts.assistantText }],
+        blocks: assistantBlocks,
       },
     ];
     const historyHash = computeConversationPrefixHash(fullConversation);

@@ -1,34 +1,42 @@
-# Building a Dedicated `CliDock` Provider Profile — Client Integration Specification
+# Building a Dedicated `CliDock` Provider Profile — Client Integration Specification (`v0.2.0`)
 
 > **Developer Reference (For Application & SDK Maintainers):**
 > This specification documents how to integrate a native **`CliDock` provider profile** into any desktop AI client, IDE extension, or SDK layer (alongside standard **OpenRouter**, **Anthropic**, or **OpenAI** provider profiles).
 >
-> By pointing your app's `CliDock` provider profile at **only one localhost URL** (e.g. `http://127.0.0.1:4140` for the Unified Multi-Provider Gateway, or `:4141` / `:4142` / `:4143` for an individual provider) plus an optional API key, your app can **auto-discover and unlock 100% of the capabilities** offered by the user's active **Claude Code (`claude`)**, **OpenAI Codex (`codex`)**, and **Google Antigravity (`agy`)** subscriptions — including live account-unlocked model catalogs, dynamic subscription quota bars & reset countdowns, multimodal vision/PDF/audio inputs, extended thinking & reasoning effort sliders, custom function calling, live web search, 1M context windows, fast/priority mode, and structured JSON schemas.
+> By pointing your app's `CliDock` provider profile at **only one localhost URL** (default `http://127.0.0.1:4140` for the Unified Multi-Provider Gateway, `:4141` / `:4142` / `:4143` for an individual provider, or **any user-chosen custom port** started via `clidock <provider> <port>` / `clidock all <port>`) plus an optional API key, your app can **auto-discover and unlock 100% of the capabilities** offered by the user's active **Claude Code (`claude`)**, **OpenAI Codex (`codex`)**, and **Google Antigravity (`agy`)** subscriptions — across **macOS, Linux, and Native Windows** — including live account-unlocked model catalogs, virtual & custom model aliases (`clidock/fast`, `clidock/smart`, `clidock/reasoning`), opt-in quota-aware cross-provider failover with circuit breakers, warm multi-turn & agentic `tool_result` prompt-cache reuse, bounded recursive tool JSON Schema normalization, dynamic subscription quota bars & login-expiry warnings, live SSE log streaming, multimodal vision/PDF/audio inputs, extended thinking & reasoning effort sliders, custom function calling, live web search, 1M context windows, fast/priority mode, and structured JSON schemas.
 
 ---
 
 ## 1. How `CliDock` Works (Architecture Mental Model)
 
-`CliDock` is a zero-dependency local loopback bridge (`127.0.0.1` only) that supervises isolated, unmodified official CLI binaries (`claude`, `codex`, `agy`) inside `.state/<provider>-home` and translates standard HTTP/SSE requests into each provider's native first-party protocol:
+`CliDock` is a zero-dependency local loopback bridge (`127.0.0.1` only) for **macOS, Linux, and Native Windows** (`install.sh` / `install.ps1`) that supervises isolated, unmodified official CLI binaries (`claude`, `codex`, `agy`) inside `.state/<provider>-home` (or `~/.clidock/state/<provider>-home`) and translates standard HTTP/SSE requests into each provider's native first-party protocol:
 
 | Default Port | Target | Underlying Transport | Models Unlocked |
 | --- | --- | --- | --- |
-| **`http://127.0.0.1:4140`** | **`gateway` (Recommended Default)** | Routes across all enabled docks (`claude`, `codex`, `agy`) | Every model from all enabled subscriptions (both unprefixed `gpt-6.2-sol` and prefixed `claude/claude-opus-5-5`, `codex/gpt-6.2-sol`, `agy/gemini-4-carbon`) |
-| **`http://127.0.0.1:4141`** | **`claude`** | Isolated `claude -p --input-format stream-json` + zero-token `control_request` plane | Anthropic Claude Pro/Max/Team subscription models (`claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `[1m]` 1M context, `opusplan`, etc.) |
-| **`http://127.0.0.1:4142`** | **`codex`** | Persistent isolated `codex app-server --listen stdio://` JSON-RPC v2 daemon | ChatGPT Plus/Pro/Team Codex models (`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-5.6-sol`, etc.) |
-| **`http://127.0.0.1:4143`** | **`agy`** | Persistent isolated `agy acp --stdio` JSON-RPC daemon + `agy --json-schema` | Google Antigravity subscription models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-pro-orchestrator`, `claude-opus-5-5-thinking`, `gemini-3.1-pro`, etc.) |
+| **`http://127.0.0.1:4140`** *(or `clidock all <port>`)* | **`gateway` (Recommended Default)** | Routes across all enabled docks (`claude`, `codex`, `agy`) with virtual/custom model aliases & opt-in quota-aware failover + circuit breaker | Every model from all enabled subscriptions (unprefixed `gpt-6.2-sol`, prefixed `claude/claude-opus-5-5`, `codex/gpt-6.2-sol`, `agy/gemini-4-carbon`, plus virtual aliases `clidock/fast`, `clidock/smart`, `clidock/reasoning` & user `modelAliases`) |
+| **`http://127.0.0.1:4141`** *(or `clidock claude <port>`)* | **`claude`** | Warm Standby persistent `claude -p --input-format stream-json` worker pool (`X-CliDock-Session: hit\|miss`) + zero-token `control_request` plane | Anthropic Claude Pro/Max/Team subscription models (`claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `[1m]` 1M context, `opusplan`, etc.) |
+| **`http://127.0.0.1:4142`** *(or `clidock codex <port>`)* | **`codex`** | Persistent isolated `codex app-server --listen stdio://` JSON-RPC v2 daemon with warm multi-turn & agentic `tool_result` session continuity | ChatGPT Plus/Pro/Team Codex models (`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-5.6-sol`, etc.) |
+| **`http://127.0.0.1:4143`** *(or `clidock agy <port>`)* | **`agy`** | Persistent isolated `agy acp --stdio` JSON-RPC daemon with warm multi-turn & agentic `tool_result` session continuity + `agy --json-schema` | Google Antigravity subscription models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-pro-orchestrator`, `claude-opus-5-5-thinking`, `gemini-3.1-pro`, etc.) |
+
+### Custom Ports & Background Daemon Support (`v0.2.0`)
+Users whose default ports (`4140`–`4143`) conflict with another local service can bind CliDock to any custom port without editing code:
+- **Single provider manual port:** `clidock claude 5151`, `clidock codex 5152`, `clidock agy 5153` *(or `--port <n>` / `-p <n>`)*
+- **Shifted multi-dock port block:** `clidock all 5150` *(shifts Gateway → `:5150`, Claude → `:5151`, Codex → `:5152`, Antigravity → `:5153` unless individually pinned via `--claude-port` / env / `~/.clidock/config.json`)*
+- **Persistent background daemon:** `clidock daemon install` runs CliDock silently at login (macOS `launchd`, Linux `systemd --user`, Windows Scheduled Task), and `clidock attach [port]` connects an interactive TUI to it live.
+- **Client Profile Rule:** **Never hardcode `4140`–`4143`.** Default the input field to `http://127.0.0.1:4140`, allow any valid `http://127.0.0.1:<port>` (or `http://localhost:<port>`) URL, and if connection fails with `ECONNREFUSED`, prompt the user to check `clidock daemon status` or run `clidock doctor`.
 
 ### Key Guarantees for Your Client App
-1. **Path Normalization Built-In:** Whether the user enters `http://127.0.0.1:4140` or `http://127.0.0.1:4140/v1` (or even if your SDK accidentally constructs `/v1/v1/messages`), `CliDock` normalizes the path automatically. **Strip trailing slashes and `/v1` when storing `baseUrl`, then append `/v1/...` cleanly.**
+1. **Path Normalization Built-In:** Whether the user enters `http://127.0.0.1:4140`, `http://127.0.0.1:5153`, or `http://127.0.0.1:4140/v1` (or even if your SDK accidentally constructs `/v1/v1/messages`), `CliDock` normalizes the path automatically. **Strip trailing slashes and `/v1` when storing `baseUrl`, then append `/v1/...` cleanly.**
 2. **Tri-Protocol Support on Every Port:** Every port simultaneously serves:
    - **Anthropic Messages API:** `POST /v1/messages` & `POST /v1/messages/count_tokens`
    - **OpenAI Chat Completions API:** `POST /v1/chat/completions`
-   - **OpenAI Responses API:** `POST /v1/responses`
-   - **CliDock Native Discovery & Quota API:** `GET /v1/clidock/profile`, `GET /v1/clidock/usage`, `GET /v1/clidock/logs`, `GET /v1/models`, `GET /health`
+   - **OpenAI Responses API:** `POST /v1/responses` *(with `: keepalive` SSE pings during long thinking pauses)*
+   - **CliDock Native Discovery, Quota & Live Log API:** `GET /v1/clidock/profile`, `GET /v1/clidock/usage`, `GET /v1/clidock/logs`, `GET /v1/clidock/logs/stream` *(SSE)*, `GET /v1/models`, `GET /health`
 3. **Authentication Header:**
    - If `auth_required_for_api` is `false` (default on localhost), no API key is required (any placeholder key like `"clidock-local"` is accepted).
-   - If the user configured `CLIDOCK_API_KEY`, pass it via **either** `Authorization: Bearer <key>` **or** `x-api-key: <key>`.
-4. **CORS Ready for Browser / Desktop Webviews:** `tauri://`, `file://`, `app://`, `capacitor://`, and `vscode-webview://` origins work out of the box. Never override the `Host` header to a non-localhost hostname (DNS-rebinding protection enforces `127.0.0.1` / `localhost`).
+   - If the user configured `CLIDOCK_API_KEY` (or `apiKey` in `~/.clidock/config.json`), pass it via **either** `Authorization: Bearer <key>` **or** `x-api-key: <key>`.
+4. **CORS & Exposed Telemetry Headers Ready for Browser / Desktop Webviews:** `tauri://`, `file://`, `app://`, `capacitor://`, and `vscode-webview://` origins work out of the box, and `Access-Control-Expose-Headers` explicitly exposes `X-CliDock-Provider`, `X-CliDock-Session`, `X-CliDock-Failover`, `X-CliDock-Model-Actual`, `X-CliDock-Alias`, `X-CliDock-Normalized-Schemas`, `X-CliDock-Quota-5h`, `X-CliDock-Quota-7d`, `X-CliDock-Assisted-Params`, and `Retry-After`. Never override the `Host` header to a non-localhost hostname (DNS-rebinding protection enforces `127.0.0.1` / `localhost`).
+5. **Automatic Tool Schema Normalization:** Clients and MCP packs can send complex JSON Schemas containing `$defs`, local `$ref` pointers (including recursive definitions), `$schema`/`$id`, or nullable `anyOf`/`oneOf` unions without pre-flattening — `CliDock` normalizes them safely before forwarding to upstream CLIs and reports the count via `X-CliDock-Normalized-Schemas`.
 
 ---
 
@@ -55,12 +63,12 @@ Passing `?refresh=true` instructs `CliDock` to query all hosted CLIs live (~150m
 ```ts
 export interface CliDockProfileResponse {
   object: "clidock.profile";
-  clidock_version: string;                  // e.g. "0.1.0"
+  clidock_version: string;                  // e.g. "0.2.0"
   provider: "gateway" | "claude" | "codex" | "agy";
   mode: "gateway" | "single";
   profile: "compat" | "strict";
   host: string;                             // "127.0.0.1"
-  port: number;                             // e.g. 4140
+  port: number;                             // e.g. 4140 (or custom user port e.g. 5150)
   base_url: string;                         // "http://127.0.0.1:4140"
   auth_required_for_api: boolean;
   endpoints: {
@@ -72,6 +80,7 @@ export interface CliDockProfileResponse {
     profile: string;                        // ".../v1/clidock/profile"
     usage: string;                          // ".../v1/clidock/usage"
     logs: string;                           // ".../v1/clidock/logs"
+    logs_stream: string;                    // ".../v1/clidock/logs/stream" (SSE real-time log feed)
     health: string;                         // ".../health"
   };
   headers: Record<string, string>;
@@ -85,17 +94,23 @@ export interface CliDockProfileResponse {
     tool_choice: Array<"auto" | "any" | "tool" | "none">;
     web_search: boolean;
     structured_json_schema: boolean;
+    tool_schema_normalization: boolean;     // true in v0.2.0+: safely flattens $defs/$ref/nullable schemas
     fast_mode: boolean;
     prefix_model_routing: boolean;
+    virtual_model_aliases: boolean;         // true in gateway mode: exposes clidock/fast|smart|reasoning + custom aliases
+    quota_aware_failover: boolean;          // true in gateway mode (active when health.failover_enabled === true)
+    live_log_stream_sse: boolean;           // true in v0.2.0+: GET /v1/clidock/logs/stream SSE push
     input_modalities: Array<"text" | "image" | "document" | "audio">;
     output_modalities: Array<"text">;
   };
+  health: Record<string, unknown>;          // Includes failover_enabled, failover_chains, circuit_breakers, model_aliases in gateway mode
   auth: Record<string, {
     loggedIn: boolean;
     authMethod: string;                     // e.g. "claude.ai", "chatgpt", "oauth-personal", "none"
     apiProvider: string;
     email: string | null;
     subscriptionType: string | null;        // e.g. "pro", "max", "plus", "antigravity"
+    loginExpiresAt?: string | null;         // ISO-8601 expiry timestamp when available (display warning if < 7d!)
     configDirectory: string;
   } | null>;
   quotas: Record<string, CliDockQuotaSnapshot | null>;
@@ -104,11 +119,11 @@ export interface CliDockProfileResponse {
 }
 
 export interface CliDockModelDefinition {
-  id: string;                               // e.g. "claude/claude-opus-5-5", "codex/gpt-6.2-sol", "agy/gemini-4-carbon"
+  id: string;                               // e.g. "clidock/smart", "claude/claude-opus-5-5", "codex/gpt-6.2-sol", "agy/gemini-4-carbon"
   object: "model";
   created: number;
   created_at: string;
-  owned_by: string;                         // "anthropic" | "openai" | "google-antigravity"
+  owned_by: string;                         // "anthropic" | "openai" | "google-antigravity" | "clidock-alias"
   provider?: "claude" | "codex" | "agy";
   display_name: string;
   type: "model";
@@ -134,10 +149,15 @@ export interface CliDockModelDefinition {
 ```
 
 #### Smart Model Filtering Rule for Gateway Mode (`mode === "gateway"`)
-When connected to the Unified Gateway (`:4140`), `models[]` contains **both** explicit provider-prefixed IDs (`claude/claude-opus-5-5`, `codex/gpt-6.2-sol`, `agy/gemini-4-carbon`) **and** unprefixed convenience IDs (`claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-carbon`).
+When connected to the Unified Gateway (`:4140` or custom `clidock all <port>`), `models[]` contains **three** categories:
+1. **Virtual & Custom Aliases (`m.owned_by === "clidock-alias"`):** `clidock/fast`, `clidock/smart`, `clidock/reasoning`, plus any user-defined remaps in `~/.clidock/config.json` (`modelAliases`). Pin these in a **"Smart Aliases"** group at the top of your picker!
+2. **Explicit Provider-Prefixed IDs (`m.id.includes("/")`):** `claude/claude-opus-5-5`, `codex/gpt-6.2-sol`, `agy/gemini-4-carbon`.
+3. **Unprefixed Convenience IDs:** `claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-carbon`.
+
 - **Recommendation for Dedicated `CliDock` Profiles:**
-  1. Filter out models belonging to providers where `auth[model.provider]?.loggedIn === false` (or show them badged as `"Sign in via /login <provider> in CliDock"`).
-  2. In `gateway` mode, prefer displaying the **prefixed IDs** (`m.id.includes("/")`) grouped by `m.provider` (`Claude Code`, `OpenAI Codex`, `Google Antigravity`)! Using `claude/...`, `codex/...`, and `agy/...` guarantees 100% deterministic provider routing even when two subscriptions offer similarly named models (such as `claude/claude-opus-5-5` vs `agy/claude-opus-5-5-thinking`).
+  1. Filter out models belonging to providers where `auth[model.provider]?.loggedIn === false` (or show them badged as `"Sign in via clidock login <provider>"`).
+  2. Display **login-expiry warnings** when `auth[provider]?.loginExpiresAt` is within 7 days (or already elapsed) so users refresh credentials proactively before sessions fail.
+  3. In `gateway` mode, prefer displaying **Virtual Aliases** (`owned_by === "clidock-alias"`) plus **prefixed IDs** (`m.id.includes("/")`) grouped by `m.provider` (`Claude Code`, `OpenAI Codex`, `Google Antigravity`)! Using `claude/...`, `codex/...`, and `agy/...` guarantees 100% deterministic provider routing even when two subscriptions offer similarly named models (such as `claude/claude-opus-5-5` vs `agy/claude-opus-5-5-thinking`).
 
 ---
 
@@ -318,10 +338,14 @@ export interface CliDockTelemetrySummary {
 > **Crucial UI Rule for Dynamic Quotas:**
 > **Never hardcode bucket IDs** in your UI! Iterate over `quota.buckets ?? []` dynamically. When providers roll out new model-specific buckets or tier changes (for example, Antigravity adding `Gemini 4 Carbon` or disabling a bucket, Anthropic adding `seven_day_opus` / `seven_day_sonnet`, or OpenAI Codex returning per-model `rateLimitsByLimitId` entries), `quota.buckets` automatically contains the exact `label`, `usedPercent`, `remainingPercent`, `disabled`, and `resetsAt` timestamp!
 
-#### Per-Response Passive Headers & Token Breakdowns
+#### Per-Response Passive Headers, Live SSE Logs & Token Breakdowns (`v0.2.0`)
 Every `/v1/messages`, `/v1/chat/completions`, and `/v1/responses` reply also includes:
 - `X-CliDock-Provider`: `"claude" | "codex" | "agy" | "gateway"`
-- `X-CliDock-Session`: `"hit" | "miss"` — indicates whether `codex` or `agy` automatically reused a warm prefix-matched session/thread for KV prompt-cache hits on stateless clients
+- `X-CliDock-Session`: `"hit" | "miss"` — indicates whether **`claude`** (warm standby pool), **`codex`**, or **`agy`** automatically reused a warm prefix-matched session/worker (including across agentic `tool_result` steps!) for KV prompt-cache hits on stateless clients
+- `X-CliDock-Failover`: e.g. `"claude->codex"` — present when opt-in quota-aware failover redirected the turn cleanly **before the first stream byte**
+- `X-CliDock-Model-Actual`: e.g. `"codex/gpt-6.2-sol"` — the actual model that served the turn after failover (render a subtle badge in chat UI when it differs from the requested model!)
+- `X-CliDock-Alias`: e.g. `"clidock/fast->claude/claude-haiku-4-5"` — present when a virtual tier or custom `config.json` alias was resolved
+- `X-CliDock-Normalized-Schemas`: e.g. `"2"` — count of caller tool schemas whose `$defs`/`$ref`/nullable unions were normalized cleanly
 - `X-CliDock-Quota-5h`: `utilization=0.12;resets_at=1795585200` (when available)
 - `X-CliDock-Quota-7d`: `utilization=0.52;resets_at=1796011200` (when available)
 - `X-CliDock-Assisted-Params`: e.g. `context_1m`, `tool_choice`, `assistant_prefill`
@@ -331,14 +355,19 @@ And every response populates live subscription usage breakdowns automatically:
 - **OpenAI `/v1/responses`**: `usage.input_tokens_details.cached_tokens`, `usage.output_tokens_details.reasoning_tokens`
 - **Anthropic `/v1/messages`**: `usage.input_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens`, `usage.output_tokens`
 
+**SSE Keepalive & Live Inspector Streams (`v0.2.0`):**
+- All three streaming routes (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`) periodically emit `: keepalive\n\n` SSE comment lines during long thinking/reasoning turns to prevent 60-second idle socket timeouts. Ensure your SSE parser ignores comment lines starting with `:`.
+- To build a live request/quota inspector pane in your IDE extension or desktop app, subscribe to `GET {baseUrl}/v1/clidock/logs/stream` (`text/event-stream`). It emits `event: connected` followed by `event: log` payloads (`{ entry: RequestLogEntry }`) in real time — the exact same endpoint powering `clidock attach`.
+
 ---
 
 ## 3. Error Handling Rules (Strict Subscription Safety)
 
 Your `CliDock` provider adapter **MUST** follow these retry rules:
-1. **`401 authentication_error`:** Do **NOT** retry automatically. Surface a clear UI prompt: *"Provider `<provider>` is not signed in on CliDock. Run `/login <provider>` in your CliDock terminal."*
-2. **`429 rate_limit_error`:** Do **NOT** hammer retries. Read the `Retry-After` response header (seconds until subscription window resets) and display the reset countdown to the user, or allow switching to another `CliDock` provider (`claude/*` <-> `codex/*` <-> `agy/*`).
-3. **`503 overloaded_error`:** Upstream capacity or binary unhealthy — wait before retrying or check `GET /health`.
+1. **`401 authentication_error`:** Do **NOT** retry automatically. Surface a clear UI prompt: *"Provider `<provider>` is not signed in on CliDock. Run `clidock login <provider>` (or `/login <provider>` inside CliDock)."*
+2. **`429 rate_limit_error`:** Do **NOT** hammer retries. Read the `Retry-After` response header (unified across all 3 providers in `v0.2.0`, in seconds until the subscription window resets) and display the reset countdown to the user — or let CliDock's opt-in quota-aware failover handle cross-provider routing automatically via `~/.clidock/config.json`.
+3. **`503 overloaded_error`:** Upstream capacity or binary unhealthy — wait before retrying or check `GET /health` (which also exposes gateway `circuit_breakers`).
+4. **Connection Refused (`ECONNREFUSED`):** Guide the user to verify the configured port matches `clidock daemon status` or `clidock <provider> <port>`, or run `clidock doctor`.
 
 ---
 
@@ -417,7 +446,8 @@ export class CliDockProviderClient {
 
   /**
    * 3. Stream chat with full support for thinking/reasoning deltas, effort, web search,
-   *    multimodal attachments (image/pdf/audio), 1M context, fast mode, and custom tools!
+   *    multimodal attachments (image/pdf/audio), 1M context, fast mode, custom tools,
+   *    warm-session headers, virtual aliases, and opt-in failover metadata!
    */
   public async *streamChat(params: {
     model: string;
@@ -434,6 +464,15 @@ export class CliDockProviderClient {
     toolChoice?: { type: "auto" | "any" | "none" | "tool"; name?: string };
     signal?: AbortSignal;
   }): AsyncGenerator<
+    | {
+        type: "response_meta";
+        provider: string | null;
+        session: string | null;
+        failover: string | null;
+        modelActual: string | null;
+        alias: string | null;
+        normalizedSchemas: number;
+      }
     | { type: "thinking_delta"; text: string }
     | { type: "text_delta"; text: string }
     | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
@@ -485,6 +524,16 @@ export class CliDockProviderClient {
       const errBody = await res.text();
       throw new Error(`CliDock request failed (HTTP ${res.status}): ${errBody}`);
     }
+
+    yield {
+      type: "response_meta",
+      provider: res.headers.get("x-clidock-provider"),
+      session: res.headers.get("x-clidock-session"),
+      failover: res.headers.get("x-clidock-failover"),
+      modelActual: res.headers.get("x-clidock-model-actual"),
+      alias: res.headers.get("x-clidock-alias"),
+      normalizedSchemas: Number.parseInt(res.headers.get("x-clidock-normalized-schemas") ?? "0", 10) || 0,
+    };
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -563,6 +612,44 @@ export class CliDockProviderClient {
       stopReason,
       usage: { inputTokens, outputTokens },
     };
+  }
+
+  /**
+   * 4. Subscribe to real-time request/failover/session logs over SSE (`GET /v1/clidock/logs/stream`).
+   */
+  public async *streamLogs(signal?: AbortSignal): AsyncGenerator<Record<string, unknown>, void, void> {
+    const res = await fetch(`${this.baseUrl}/v1/clidock/logs/stream`, {
+      method: "GET",
+      headers: this.buildHeaders({ Accept: "text/event-stream" }),
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`CliDock live log stream failed (HTTP ${res.status}): ${await res.text()}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary: number;
+      while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+        const rawFrame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        let eventName = "message";
+        let dataLine = "";
+        for (const line of rawFrame.split(/\r?\n/)) {
+          if (line.startsWith(":")) continue; // Ignore SSE keepalive comments
+          if (line.startsWith("event:")) eventName = line.slice(6).trim();
+          if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+        }
+        if (eventName === "log" && dataLine) {
+          yield JSON.parse(dataLine) as Record<string, unknown>;
+        }
+      }
+    }
   }
 }
 ```

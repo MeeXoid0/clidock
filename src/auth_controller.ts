@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { buildChildEnv, ensureIsolatedDirectories } from "./child_env.ts";
+import { childSpawnDefaults, killProcessTree, resolveSpawnCommand } from "./core/platform.ts";
 import {
   buildAuthLoginArgs,
   buildAuthLogoutArgs,
@@ -107,9 +108,11 @@ export class AuthController {
     const args = buildAuthStatusArgs();
 
     const result = await new Promise<{ stdout: string; stderr: string; exitCode: number | null }>((resolve, reject) => {
-      const child = spawn(this.config.binaryPath, args, {
+      const cmd = resolveSpawnCommand(this.config.binaryPath, args);
+      const child = spawn(cmd.command, cmd.args, {
         cwd: workdir,
         env,
+        windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
 
@@ -176,10 +179,11 @@ export class AuthController {
     const interactive = options.interactive === true;
     const timeoutMs = options.timeoutMs ?? 5 * 60 * 1000;
 
-    const child = spawn(this.config.binaryPath, args, {
+    const loginCmd = resolveSpawnCommand(this.config.binaryPath, args);
+    const child = spawn(loginCmd.command, loginCmd.args, {
       cwd: workdir,
       env,
-      detached: !interactive,
+      ...childSpawnDefaults(!interactive),
       stdio: interactive ? ["inherit", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
     });
 
@@ -235,7 +239,7 @@ export class AuthController {
     const cancel = (): void => {
       try {
         if (!interactive && child.pid) {
-          process.kill(-child.pid, "SIGTERM");
+          killProcessTree(child.pid, "SIGTERM");
         } else {
           child.kill("SIGTERM");
         }
@@ -325,9 +329,11 @@ export class AuthController {
     const args = buildAuthLogoutArgs();
 
     const result = await new Promise<{ stdout: string; stderr: string; exitCode: number | null }>((resolve, reject) => {
-      const child = spawn(this.config.binaryPath, args, {
+      const cmd = resolveSpawnCommand(this.config.binaryPath, args);
+      const child = spawn(cmd.command, cmd.args, {
         cwd: workdir,
         env,
+        windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
 

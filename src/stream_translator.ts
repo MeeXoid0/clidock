@@ -81,6 +81,27 @@ export interface TranslationOutcome {
   };
 }
 
+export function parseRetryAfterSecondsFromText(text: string): number | undefined {
+  if (!text) return undefined;
+  const resetMatch = text.match(
+    /(?:resets?|try\s+again|retry(?:\s+after)?)\s+in\s+(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?)?)?\s*)?(?:(\d+)\s*s(?:ec(?:onds?)?)?)?/i,
+  );
+  if (resetMatch && (resetMatch[1] || resetMatch[2] || resetMatch[3] || resetMatch[4])) {
+    const d = resetMatch[1] ? Number.parseInt(resetMatch[1], 10) : 0;
+    const h = resetMatch[2] ? Number.parseInt(resetMatch[2], 10) : 0;
+    const m = resetMatch[3] ? Number.parseInt(resetMatch[3], 10) : 0;
+    const s = resetMatch[4] ? Number.parseInt(resetMatch[4], 10) : 0;
+    const total = d * 86_400 + h * 3600 + m * 60 + s;
+    if (total > 0) return total;
+  }
+  const retryAfterMatch = text.match(/retry[- ]after[:\s]+(\d+)\s*s?/i);
+  if (retryAfterMatch) {
+    const sec = Number.parseInt(retryAfterMatch[1], 10);
+    if (Number.isFinite(sec) && sec > 0) return sec;
+  }
+  return undefined;
+}
+
 export function classifyUpstreamError(
   messageText: string,
   opts?: {
@@ -107,14 +128,17 @@ export function classifyUpstreamError(
     errCode === "rate_limit" ||
     errCode === "rate_limit_error" ||
     status === 429 ||
-    /rate.?limit|quota.*exceeded|usage limit|too many requests|429/i.test(text)
+    /rate.?limit|quota.*exceeded|quota\s+reached|usage limit|too many requests|429/i.test(text)
   ) {
     const resetsAt =
       opts?.rateLimitInfo && typeof opts.rateLimitInfo.resetsAt === "number"
         ? opts.rateLimitInfo.resetsAt
         : undefined;
-    const retryAfterSec =
+    let retryAfterSec =
       resetsAt !== undefined ? Math.max(1, Math.ceil(resetsAt - Date.now() / 1000)) : undefined;
+    if (retryAfterSec === undefined) {
+      retryAfterSec = parseRetryAfterSecondsFromText(text);
+    }
     return new UpstreamStreamError(429, "rate_limit_error", text, {
       resetAtEpochSec: resetsAt,
       retryAfterSec,

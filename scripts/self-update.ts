@@ -75,10 +75,21 @@ async function fetchGitHubRelease(repo: string, targetTag?: string): Promise<Rec
   }
 }
 
-function downloadFile(url: string, dest: string): void {
+async function downloadFile(url: string, dest: string): Promise<void> {
   fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-  const args = ["-fsSL", "--connect-timeout", "10", "--max-time", "180", url, "-o", dest];
-  execFileSync("curl", args, { stdio: "inherit" });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 180_000);
+  timer.unref();
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": `clidock-self-updater/${CLIDOCK_VERSION}` },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} downloading ${url}`);
+    fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function parseExpectedSha256(sumsContent: string, assetName: string): string | null {
@@ -136,14 +147,25 @@ function runUninstall(argv: readonly string[]): void {
   const clidockHome = process.env.CLIDOCK_HOME
     ? path.resolve(process.env.CLIDOCK_HOME)
     : path.join(os.homedir(), ".clidock");
-  const shimPath = process.env.CLIDOCK_INSTALL_BIN
-    ? path.resolve(process.env.CLIDOCK_INSTALL_BIN, "clidock")
-    : path.join(os.homedir(), ".local", "bin", "clidock");
+  const shimCandidates = process.env.CLIDOCK_INSTALL_BIN
+    ? [
+        path.resolve(process.env.CLIDOCK_INSTALL_BIN, "clidock"),
+        path.resolve(process.env.CLIDOCK_INSTALL_BIN, "clidock.cmd"),
+        path.resolve(process.env.CLIDOCK_INSTALL_BIN, "clidock.ps1"),
+      ]
+    : process.platform === "win32"
+      ? [
+          path.join(clidockHome, "bin", "clidock.cmd"),
+          path.join(clidockHome, "bin", "clidock.ps1"),
+        ]
+      : [path.join(os.homedir(), ".local", "bin", "clidock")];
 
   const removed: string[] = [];
-  if (fs.existsSync(shimPath)) {
-    fs.rmSync(shimPath, { force: true });
-    removed.push(shimPath);
+  for (const shimPath of shimCandidates) {
+    if (fs.existsSync(shimPath)) {
+      fs.rmSync(shimPath, { force: true });
+      removed.push(shimPath);
+    }
   }
 
   if (fs.existsSync(clidockHome)) {
@@ -272,8 +294,8 @@ async function main(): Promise<void> {
     const sumsPath = path.join(stageDir, "SHA256SUMS");
 
     console.log(`[self-update] Downloading ${tarballName} and SHA256SUMS from ${repo}@${tagName}...`);
-    downloadFile(tarballAsset.browser_download_url, tarballPath);
-    downloadFile(sumsAsset.browser_download_url, sumsPath);
+    await downloadFile(tarballAsset.browser_download_url, tarballPath);
+    await downloadFile(sumsAsset.browser_download_url, sumsPath);
 
     const expectedHash = parseExpectedSha256(fs.readFileSync(sumsPath, "utf8"), tarballName);
     if (!expectedHash) {
@@ -306,10 +328,15 @@ async function main(): Promise<void> {
     fs.renameSync(tmpExtractDir, targetReleaseDir);
 
     const currentLink = path.join(layout.clidockHome, "current");
-    const tmpLink = `${currentLink}.tmp.${process.pid}`;
-    fs.rmSync(tmpLink, { force: true });
-    fs.symlinkSync(path.join("releases", tagName), tmpLink);
-    fs.renameSync(tmpLink, currentLink);
+    if (process.platform === "win32") {
+      fs.rmSync(currentLink, { recursive: true, force: true });
+      fs.symlinkSync(targetReleaseDir, currentLink, "junction");
+    } else {
+      const tmpLink = `${currentLink}.tmp.${process.pid}`;
+      fs.rmSync(tmpLink, { force: true });
+      fs.symlinkSync(path.join("releases", tagName), tmpLink);
+      fs.renameSync(tmpLink, currentLink);
+    }
 
     pruneOldReleases(releasesDir, new Set([tagName, `v${CLIDOCK_VERSION}`]));
 

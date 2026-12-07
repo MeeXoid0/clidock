@@ -3,6 +3,7 @@ import type { AuthLoginHandle, AuthLoginOptions, AuthLogoutResult, AuthStatusRes
 import {
   DockError,
   DockEventBus,
+  normalizeDockError,
   type CountTokensResult,
   type DockLogger,
   type DockProfile,
@@ -15,6 +16,15 @@ import {
 } from "../engine.ts";
 import type { ModelDefinition } from "../model_catalog.ts";
 import type { ProbeSnapshot } from "../version_adapter.ts";
+import {
+  isFailoverEligibleStatus,
+  isProviderQuotaExhausted,
+  parseFailoverChains,
+  ProviderCircuitBreaker,
+  resolveFallbackTargets,
+  type FailoverChain,
+} from "./failover.ts";
+import { buildAliasModelDefinitions, resolveModelAlias } from "./model_aliases.ts";
 import { TelemetryStore } from "./telemetry.ts";
 import type {
   CliDock,
@@ -24,6 +34,14 @@ import type {
   HttpListenInfo,
   ProviderId,
 } from "./types.ts";
+
+export interface MultiDockFailoverOptions {
+  enabled?: boolean;
+  chains?: string | readonly string[];
+  circuitBreakerThreshold?: number;
+  circuitBreakerCooldownSec?: number;
+  quotaExhaustedThreshold?: number;
+}
 
 export interface MultiDockConfig {
   providers?: readonly ProviderId[];
@@ -36,6 +54,9 @@ export interface MultiDockConfig {
   enableControlApi?: boolean;
   enableGateway?: boolean;
   gatewayPort?: number;
+  failover?: MultiDockFailoverOptions;
+  modelAliases?: Record<string, string>;
+  enableDefaultAliases?: boolean;
   claude?: Partial<CliDockConfig>;
   codex?: Partial<CliDockConfig>;
   agy?: Partial<CliDockConfig>;
@@ -62,11 +83,24 @@ export function resolveModelRoute(
   rawModel: string,
   enabledProviders: ReadonlySet<ProviderId>,
   headerOverride?: string,
-): { provider: ProviderId; strippedModel: string } {
-  const trimmed = (rawModel ?? "").trim();
-  if (!trimmed) {
+  opts?: {
+    modelAliases?: Readonly<Record<string, string>>;
+    enableDefaultAliases?: boolean;
+  },
+): { provider: ProviderId; strippedModel: string; aliasApplied?: string } {
+  const initialTrimmed = (rawModel ?? "").trim();
+  if (!initialTrimmed) {
     throw new DockError(400, "invalid_request_error", "Field 'model' is required and must be non-empty.");
   }
+
+  const aliasRes = resolveModelAlias(
+    initialTrimmed,
+    enabledProviders,
+    opts?.modelAliases,
+    opts?.enableDefaultAliases ?? true,
+  );
+  const trimmed = aliasRes.resolvedModel;
+  const aliasMeta = aliasRes.aliasApplied ? { aliasApplied: aliasRes.aliasApplied } : {};
 
   // 1. Explicit <provider>/<model> prefix always wins (disambiguates e.g. claude/claude-opus-5-5 vs agy/claude-opus-5-5-thinking)
   const slashIdx = trimmed.indexOf("/");
@@ -77,7 +111,7 @@ export function resolveModelRoute(
       if (!enabledProviders.has(prefix)) {
         throw new DockError(404, "not_found_error", `Provider '${prefix}' is not enabled on this MultiDock gateway.`);
       }
-      return { provider: prefix, strippedModel: rest };
+      return { provider: prefix, strippedModel: rest, ...aliasMeta };
     }
   }
 
@@ -86,27 +120,27 @@ export function resolveModelRoute(
     if (!enabledProviders.has(headerOverride)) {
       throw new DockError(404, "not_found_error", `Requested provider '${headerOverride}' is not enabled.`);
     }
-    return { provider: headerOverride, strippedModel: trimmed };
+    return { provider: headerOverride, strippedModel: trimmed, ...aliasMeta };
   }
 
   const lower = trimmed.toLowerCase();
 
   // 3. Unambiguous model family auto-routing
   if (/^(?:gpt-|o1|o3|o4|codex|chatgpt)/i.test(lower) || lower.includes("daybreak")) {
-    if (enabledProviders.has("codex")) return { provider: "codex", strippedModel: trimmed };
+    if (enabledProviders.has("codex")) return { provider: "codex", strippedModel: trimmed, ...aliasMeta };
   }
   if (/^(?:gemini|orchestrator)/i.test(lower) || lower.endsWith("-thinking")) {
-    if (enabledProviders.has("agy")) return { provider: "agy", strippedModel: trimmed };
+    if (enabledProviders.has("agy")) return { provider: "agy", strippedModel: trimmed, ...aliasMeta };
   }
   if (/^(?:claude|fable|opus|sonnet|haiku)/i.test(lower)) {
-    if (enabledProviders.has("claude")) return { provider: "claude", strippedModel: trimmed };
-    if (enabledProviders.has("agy")) return { provider: "agy", strippedModel: trimmed };
+    if (enabledProviders.has("claude")) return { provider: "claude", strippedModel: trimmed, ...aliasMeta };
+    if (enabledProviders.has("agy")) return { provider: "agy", strippedModel: trimmed, ...aliasMeta };
   }
 
   // Fallback to first enabled provider
   for (const candidate of ["claude", "codex", "agy"] as const) {
     if (enabledProviders.has(candidate)) {
-      return { provider: candidate, strippedModel: trimmed };
+      return { provider: candidate, strippedModel: trimmed, ...aliasMeta };
     }
   }
 
@@ -129,6 +163,12 @@ export class UnifiedGatewayEngine implements CliDockServerEngine {
 
   private readonly docks: ReadonlyMap<ProviderId, CliDock>;
   private readonly logger?: DockLogger;
+  private failoverEnabled: boolean;
+  private failoverChains: FailoverChain[];
+  private quotaExhaustedThreshold: number;
+  private circuitBreaker: ProviderCircuitBreaker;
+  private modelAliases: Record<string, string>;
+  private enableDefaultAliases: boolean;
 
   constructor(
     docks: ReadonlyMap<ProviderId, CliDock>,
@@ -140,6 +180,9 @@ export class UnifiedGatewayEngine implements CliDockServerEngine {
       corsOrigins?: string[];
       allowDesktopOrigins?: boolean;
       enableControlApi?: boolean;
+      failover?: MultiDockFailoverOptions;
+      modelAliases?: Record<string, string>;
+      enableDefaultAliases?: boolean;
       telemetry?: TelemetryStore;
       logger?: DockLogger;
     } = {},
@@ -161,6 +204,45 @@ export class UnifiedGatewayEngine implements CliDockServerEngine {
     this.events = new DockEventBus();
     this.telemetry = opts.telemetry ?? new TelemetryStore();
     this.logger = opts.logger;
+
+    this.failoverChains = parseFailoverChains(opts.failover?.chains);
+    this.failoverEnabled = opts.failover?.enabled === true && this.failoverChains.length > 0;
+    this.quotaExhaustedThreshold = opts.failover?.quotaExhaustedThreshold ?? 0.99;
+    this.circuitBreaker = new ProviderCircuitBreaker({
+      threshold: opts.failover?.circuitBreakerThreshold ?? 2,
+      cooldownMs: (opts.failover?.circuitBreakerCooldownSec ?? 60) * 1000,
+    });
+    this.modelAliases = { ...(opts.modelAliases ?? {}) };
+    this.enableDefaultAliases = opts.enableDefaultAliases !== false;
+  }
+
+  public updateGatewayRouting(update: {
+    failover?: MultiDockFailoverOptions;
+    modelAliases?: Record<string, string>;
+    enableDefaultAliases?: boolean;
+  }): void {
+    if (update.failover !== undefined) {
+      this.failoverChains = parseFailoverChains(update.failover.chains);
+      this.failoverEnabled = update.failover.enabled === true && this.failoverChains.length > 0;
+      if (update.failover.quotaExhaustedThreshold !== undefined) {
+        this.quotaExhaustedThreshold = update.failover.quotaExhaustedThreshold;
+      }
+      if (
+        update.failover.circuitBreakerThreshold !== undefined ||
+        update.failover.circuitBreakerCooldownSec !== undefined
+      ) {
+        this.circuitBreaker = new ProviderCircuitBreaker({
+          threshold: update.failover.circuitBreakerThreshold ?? 2,
+          cooldownMs: (update.failover.circuitBreakerCooldownSec ?? 60) * 1000,
+        });
+      }
+    }
+    if (update.modelAliases !== undefined) {
+      this.modelAliases = { ...update.modelAliases };
+    }
+    if (update.enableDefaultAliases !== undefined) {
+      this.enableDefaultAliases = update.enableDefaultAliases;
+    }
   }
 
   private enabledSet(): Set<ProviderId> {
@@ -246,6 +328,10 @@ export class UnifiedGatewayEngine implements CliDockServerEngine {
       provider: "gateway",
       profile: this.profile,
       enabled_providers: [...this.docks.keys()],
+      failover_enabled: this.failoverEnabled,
+      failover_chains: this.failoverChains.map((c) => c.raw),
+      circuit_breakers: this.circuitBreaker.snapshot(),
+      model_aliases: { ...this.modelAliases },
       providers: providersHealth,
     };
   }
@@ -275,6 +361,12 @@ export class UnifiedGatewayEngine implements CliDockServerEngine {
         }
       }
     }
+    for (const aliasDef of buildAliasModelDefinitions(this.enabledSet(), this.modelAliases, this.enableDefaultAliases)) {
+      if (!seen.has(aliasDef.id)) {
+        seen.add(aliasDef.id);
+        all.push(aliasDef);
+      }
+    }
     return {
       object: "list",
       data: all,
@@ -286,7 +378,10 @@ export class UnifiedGatewayEngine implements CliDockServerEngine {
 
   public getModel(id: string): ModelDefinition | null {
     try {
-      const routed = resolveModelRoute(id, this.enabledSet());
+      const routed = resolveModelRoute(id, this.enabledSet(), undefined, {
+        modelAliases: this.modelAliases,
+        enableDefaultAliases: this.enableDefaultAliases,
+      });
       return this.docks.get(routed.provider)?.models.get(routed.strippedModel) ?? null;
     } catch {
       return null;
@@ -294,7 +389,10 @@ export class UnifiedGatewayEngine implements CliDockServerEngine {
   }
 
   public countTokens(req: Partial<MessagesCreateRequest>): CountTokensResult {
-    const routed = resolveModelRoute(String(req.model ?? ""), this.enabledSet());
+    const routed = resolveModelRoute(String(req.model ?? ""), this.enabledSet(), undefined, {
+      modelAliases: this.modelAliases,
+      enableDefaultAliases: this.enableDefaultAliases,
+    });
     const target = this.docks.get(routed.provider)!;
     return target.messages.countTokens({ ...req, model: routed.strippedModel });
   }
@@ -314,9 +412,18 @@ export class UnifiedGatewayEngine implements CliDockServerEngine {
   private prepareTargetCall(
     req: MessagesCreateRequest,
     opts?: RequestExecutionOptions,
-  ): { target: CliDock; provider: ProviderId; cleanReq: MessagesCreateRequest; cleanOpts: RequestExecutionOptions } {
+  ): {
+    target: CliDock;
+    provider: ProviderId;
+    cleanReq: MessagesCreateRequest;
+    cleanOpts: RequestExecutionOptions;
+    aliasApplied?: string;
+  } {
     const headerOverride = opts?.customHeaders?.["X-CliDock-Provider"];
-    const routed = resolveModelRoute(req.model, this.enabledSet(), headerOverride);
+    const routed = resolveModelRoute(req.model, this.enabledSet(), headerOverride, {
+      modelAliases: this.modelAliases,
+      enableDefaultAliases: this.enableDefaultAliases,
+    });
     const target = this.docks.get(routed.provider)!;
     const nextCustomHeaders = { ...(opts?.customHeaders ?? {}) };
     delete nextCustomHeaders["X-CliDock-Provider"];
@@ -329,37 +436,123 @@ export class UnifiedGatewayEngine implements CliDockServerEngine {
       provider: routed.provider,
       cleanReq: { ...req, model: routed.strippedModel },
       cleanOpts,
+      aliasApplied: routed.aliasApplied,
     };
+  }
+
+  private buildCandidatePlan(
+    primaryProvider: ProviderId,
+    primaryModel: string,
+    explicitProviderHeader: boolean,
+  ): Array<{ provider: ProviderId; model: string; target: CliDock; isFallback: boolean }> {
+    const primaryDock = this.docks.get(primaryProvider)!;
+    const plan: Array<{ provider: ProviderId; model: string; target: CliDock; isFallback: boolean }> = [
+      { provider: primaryProvider, model: primaryModel, target: primaryDock, isFallback: false },
+    ];
+    if (!this.failoverEnabled || explicitProviderHeader) {
+      return plan;
+    }
+    const fallbacks = resolveFallbackTargets(primaryProvider, primaryModel, this.failoverChains);
+    for (const fb of fallbacks) {
+      const dock = this.docks.get(fb.provider);
+      if (!dock) continue;
+      if (plan.some((p) => p.provider === fb.provider && p.model === fb.model)) continue;
+      plan.push({ provider: fb.provider, model: fb.model, target: dock, isFallback: true });
+    }
+    return plan;
+  }
+
+  private async dispatchWithFailover<T extends { headers: Record<string, string> }>(
+    req: MessagesCreateRequest,
+    opts: RequestExecutionOptions,
+    invoke: (target: CliDock, cleanReq: MessagesCreateRequest, cleanOpts: RequestExecutionOptions) => Promise<T>,
+  ): Promise<T> {
+    const explicitHeader = Boolean(opts.customHeaders?.["X-CliDock-Provider"]);
+    const prepared = this.prepareTargetCall(req, opts);
+    const plan = this.buildCandidatePlan(prepared.provider, prepared.cleanReq.model, explicitHeader);
+
+    let lastErr: unknown = null;
+    for (let i = 0; i < plan.length; i += 1) {
+      const cand = plan[i];
+      const hasMoreCandidates = i + 1 < plan.length;
+
+      // Refresh circuit breaker early if a quota window reset has elapsed
+      const cachedQuota = cand.target.quota();
+      this.circuitBreaker.closeIfQuotaReset(cand.provider, cachedQuota);
+
+      // Pre-dispatch quota & circuit-breaker skip ONLY when a fallback candidate exists
+      if (hasMoreCandidates && this.failoverEnabled) {
+        if (!cand.target.engine.isHealthy()) {
+          this.logger?.warn("failover_skip_unhealthy", { from: cand.provider, next: plan[i + 1].provider });
+          continue;
+        }
+        if (this.circuitBreaker.isOpen(cand.provider)) {
+          this.logger?.warn("failover_skip_circuit_open", { from: cand.provider, next: plan[i + 1].provider });
+          continue;
+        }
+        if (isProviderQuotaExhausted(cachedQuota, this.quotaExhaustedThreshold)) {
+          this.logger?.warn("failover_skip_quota_exhausted", { from: cand.provider, next: plan[i + 1].provider });
+          continue;
+        }
+      }
+
+      try {
+        // Clean pre-first-byte boundary: engines prime first event before returning stream
+        const res = await invoke(cand.target, { ...prepared.cleanReq, model: cand.model }, prepared.cleanOpts);
+        this.circuitBreaker.recordSuccess(cand.provider);
+        const outHeaders: Record<string, string> = {
+          ...res.headers,
+          "X-CliDock-Provider": cand.provider,
+          ...(prepared.aliasApplied ? { "X-CliDock-Alias": prepared.aliasApplied } : {}),
+        };
+        if (cand.isFallback) {
+          outHeaders["X-CliDock-Failover"] = `${prepared.provider}->${cand.provider}`;
+          outHeaders["X-CliDock-Model-Actual"] = `${cand.provider}/${cand.model}`;
+        }
+        return {
+          ...res,
+          headers: outHeaders,
+        };
+      } catch (err) {
+        const norm = normalizeDockError(err);
+        lastErr = norm;
+        if (isFailoverEligibleStatus(norm.statusCode)) {
+          this.circuitBreaker.recordFailure(cand.provider, norm.statusCode, norm.message, {
+            retryAfterSec: norm.retryAfterSec,
+          });
+          if (hasMoreCandidates && this.failoverEnabled && !opts.signal?.aborted) {
+            this.logger?.warn("failover_triggered", {
+              from: cand.provider,
+              to: plan[i + 1].provider,
+              statusCode: norm.statusCode,
+              reason: norm.message,
+            });
+            continue;
+          }
+        }
+        throw norm;
+      }
+    }
+
+    throw normalizeDockError(lastErr ?? new DockError(503, "overloaded_error", "All failover candidates failed."));
   }
 
   public async createMessageStream(
     req: MessagesCreateRequest,
     opts: RequestExecutionOptions = {},
   ): Promise<MessagesStreamResult> {
-    const { target, provider, cleanReq, cleanOpts } = this.prepareTargetCall(req, opts);
-    const res = await target.messages.createStream(cleanReq, cleanOpts);
-    return {
-      ...res,
-      headers: {
-        ...res.headers,
-        "X-CliDock-Provider": provider,
-      },
-    };
+    return this.dispatchWithFailover(req, opts, (target, cleanReq, cleanOpts) =>
+      target.messages.createStream(cleanReq, cleanOpts),
+    );
   }
 
   public async createMessage(
     req: MessagesCreateRequest,
     opts: RequestExecutionOptions = {},
   ): Promise<MessagesJsonResult> {
-    const { target, provider, cleanReq, cleanOpts } = this.prepareTargetCall(req, opts);
-    const res = await target.messages.createJson(cleanReq, cleanOpts);
-    return {
-      ...res,
-      headers: {
-        ...res.headers,
-        "X-CliDock-Provider": provider,
-      },
-    };
+    return this.dispatchWithFailover(req, opts, (target, cleanReq, cleanOpts) =>
+      target.messages.createJson(cleanReq, cleanOpts),
+    );
   }
 
   public async close(): Promise<void> {

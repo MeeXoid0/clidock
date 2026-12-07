@@ -487,12 +487,13 @@ describe("Simulated End-User Workflows: Profile Discovery, Dynamic Quotas, Multi
       // 10. Verify Claude-Code-style live `/` command filtering & `/open ` log preview filtering
       const ctxAll = tui.getSuggestionContext();
       const allSlash = getSlashCommandSuggestions("/", ctxAll);
-      assert.equal(allSlash.length, 12);
+      assert.equal(allSlash.length, 13);
+      assert.ok(allSlash.some((s) => s.command === "/reload"));
 
       const loSlash = getSlashCommandSuggestions("/lo", ctxAll);
       assert.deepEqual(
         loSlash.map((s) => s.command),
-        ["/logs", "/login", "/logout"],
+        ["/logs", "/login", "/logout", "/reload"],
       );
 
       const loginSubs = getSlashCommandSuggestions("/login ", ctxAll);

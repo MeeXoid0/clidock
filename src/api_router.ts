@@ -358,6 +358,7 @@ export class ApiHttpServer {
   private server: http.Server | null = null;
   private listenPort: number | null = null;
   private readonly activeLogins: Map<string, AuthLoginHandle> = new Map();
+  private readonly activeLogStreams: Set<ServerResponse> = new Set();
 
   constructor(engine: CliDockServerEngine) {
     this.engine = engine;
@@ -406,6 +407,11 @@ export class ApiHttpServer {
       corsHeaders["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
       corsHeaders["Access-Control-Expose-Headers"] = [
         "X-CliDock-Provider",
+        "X-CliDock-Session",
+        "X-CliDock-Failover",
+        "X-CliDock-Model-Actual",
+        "X-CliDock-Alias",
+        "X-CliDock-Normalized-Schemas",
         "X-CliDock-Ignored-Params",
         "X-CliDock-Assisted-Params",
         "X-CliDock-Filtered-Blocks",
@@ -419,6 +425,7 @@ export class ApiHttpServer {
         "X-Layer-Token-Count",
         "X-Layer-Quota-5h",
         "X-Layer-Quota-7d",
+        "Retry-After",
       ].join(", ");
     }
 
@@ -526,6 +533,7 @@ export class ApiHttpServer {
         profile: `${baseUrl}/v1/clidock/profile`,
         usage: `${baseUrl}/v1/clidock/usage`,
         logs: `${baseUrl}/v1/clidock/logs`,
+        logs_stream: `${baseUrl}/v1/clidock/logs/stream`,
         health: `${baseUrl}/health`,
       },
       headers: {
@@ -549,8 +557,12 @@ export class ApiHttpServer {
         tool_choice: ["auto", "any", "tool", "none"],
         web_search: anyWebSearch,
         structured_json_schema: true,
+        tool_schema_normalization: true,
         fast_mode: anyFastMode,
         prefix_model_routing: this.engine.provider === "gateway",
+        virtual_model_aliases: this.engine.provider === "gateway",
+        quota_aware_failover: this.engine.provider === "gateway",
+        live_log_stream_sse: true,
         input_modalities: [...modalitySet],
         output_modalities: ["text"],
       },
@@ -600,6 +612,7 @@ export class ApiHttpServer {
               "/v1/clidock/profile",
               "/v1/clidock/usage",
               "/v1/clidock/logs",
+              "/v1/clidock/logs/stream",
               "/health",
             ],
             port,
@@ -684,6 +697,43 @@ export class ApiHttpServer {
             },
             corsHeaders,
           );
+          return;
+        }
+
+        if (method === "GET" && pathname === "/v1/clidock/logs/stream") {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive",
+            "X-Accel-Buffering": "no",
+            ...corsHeaders,
+          });
+          this.activeLogStreams.add(res);
+          res.write(`event: connected\ndata: ${JSON.stringify({ provider: this.engine.provider, version: CLIDOCK_VERSION })}\n\n`);
+
+          const sendLogEvent = (type: string, entry?: unknown): void => {
+            if (res.writableEnded) return;
+            res.write(`event: ${type}\ndata: ${JSON.stringify(entry !== undefined ? { entry } : {})}\n\n`);
+          };
+          const unsubStart = this.engine.telemetry.subscribe("log_start", (e) => sendLogEvent("log_start", e));
+          const unsubUpdate = this.engine.telemetry.subscribe("log_update", (e) => sendLogEvent("log_update", e));
+          const unsubComplete = this.engine.telemetry.subscribe("log_complete", (e) => sendLogEvent("log_complete", e));
+          const unsubCleared = this.engine.telemetry.subscribe("logs_cleared", (e) => sendLogEvent("logs_cleared", e));
+
+          const pingTimer = setInterval(() => {
+            if (!res.writableEnded) res.write(": keepalive\n\n");
+          }, this.engine.ssePingIntervalMs);
+          pingTimer.unref();
+
+          const cleanup = (): void => {
+            this.activeLogStreams.delete(res);
+            clearInterval(pingTimer);
+            unsubStart();
+            unsubUpdate();
+            unsubComplete();
+            unsubCleared();
+          };
+          res.once("close", cleanup);
           return;
         }
 
@@ -1036,6 +1086,13 @@ export class ApiHttpServer {
           ...outHeaders,
         });
 
+        const pingTimer = setInterval(() => {
+          if (!res.writableEnded && !abortController.signal.aborted) {
+            res.write(": keepalive\n\n");
+          }
+        }, this.engine.ssePingIntervalMs);
+        pingTimer.unref();
+
         const tapped = wrapStreamWithTelemetry(streamResult.stream, tracker, messagesReq.model, outHeaders);
         try {
           for await (const chunk of messagesStreamToOpenAiResponsesSse(tapped, messagesReq.model)) {
@@ -1048,6 +1105,7 @@ export class ApiHttpServer {
             res.write(`event: error\ndata: ${JSON.stringify(formatOpenAiErrorBody(norm))}\n\n`);
           }
         } finally {
+          clearInterval(pingTimer);
           requestFinished = true;
           if (!res.writableEnded) res.end();
         }
@@ -1192,6 +1250,14 @@ export class ApiHttpServer {
       handle.cancel();
     }
     this.activeLogins.clear();
+    for (const streamRes of [...this.activeLogStreams]) {
+      try {
+        if (!streamRes.writableEnded) streamRes.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.activeLogStreams.clear();
     this.listenPort = null;
 
     if (!this.server) return;

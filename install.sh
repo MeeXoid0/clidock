@@ -451,6 +451,9 @@ EOF
 set -eu
 export CLIDOCK_HOME="\${CLIDOCK_HOME:-${INSTALL_HOME}}"
 export CLIDOCK_CLI_NAME="clidock"
+if [ -n "\${HTTP_PROXY:-}\${HTTPS_PROXY:-}\${ALL_PROXY:-}\${http_proxy:-}\${https_proxy:-}\${all_proxy:-}" ]; then
+  export NODE_USE_ENV_PROXY="\${NODE_USE_ENV_PROXY:-1}"
+fi
 if [ -x "\$CLIDOCK_HOME/runtime/node/bin/node" ]; then
   exec "\$CLIDOCK_HOME/runtime/node/bin/node" "\$CLIDOCK_HOME/current/src/main.ts" "\$@"
 fi

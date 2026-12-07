@@ -42,7 +42,9 @@ describe("prompt_mapper & mcp_tool_bridge", () => {
       assert.ok(spilled.systemPromptFile);
       assert.equal(path.dirname(spilled.systemPromptFile), path.resolve(tmpDir));
       assert.equal(fs.readFileSync(spilled.systemPromptFile, "utf8"), bigSystem);
-      assert.equal(fs.statSync(spilled.systemPromptFile).mode & 0o777, 0o600);
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(spilled.systemPromptFile).mode & 0o777, 0o600);
+      }
       assert.deepEqual(spilled.cleanupPaths, [spilled.systemPromptFile]);
 
       assert.throws(

@@ -53,8 +53,10 @@ describe("child_env & version_adapter policy enforcement", () => {
       }
       assert.equal(env.TMPDIR, path.resolve(tmpDir));
 
-      const stat = fs.statSync(configDir);
-      assert.equal(stat.mode & 0o777, 0o700);
+      if (process.platform !== "win32") {
+        const stat = fs.statSync(configDir);
+        assert.equal(stat.mode & 0o777, 0o700);
+      }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

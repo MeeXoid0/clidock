@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { defaultSystemPath, resolvePlatformBinaryPath, resolveSpawnCommand } from "../../core/platform.ts";
+import { applyLoopbackNoProxy } from "../../core/proxy_env.ts";
 
 /**
  * Dedicated quarantine module for all Claude CLI binary specifics:
@@ -354,14 +356,11 @@ export function getForbiddenCustomHeaders(): readonly string[] {
 }
 
 export function getDefaultPinnedBinaryPath(projectRoot: string): string {
-  return path.join(projectRoot, "bin", "claude");
+  return resolvePlatformBinaryPath(projectRoot, "claude");
 }
 
 export function resolveBinaryPath(projectRoot: string, configuredPath?: string): string {
-  if (configuredPath && configuredPath.trim().length > 0) {
-    return path.resolve(configuredPath.trim());
-  }
-  return getDefaultPinnedBinaryPath(projectRoot);
+  return resolvePlatformBinaryPath(projectRoot, "claude", configuredPath);
 }
 
 /**
@@ -605,9 +604,11 @@ function runZeroNetworkProbe(
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(binaryPath, args, {
+      const cmd = resolveSpawnCommand(binaryPath, args);
+      child = spawn(cmd.command, cmd.args, {
         cwd,
         env,
+        windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (err) {
@@ -664,7 +665,7 @@ function buildProbeEnv(configDir: string, tmpDir: string, baseEnv?: Record<strin
   const source: Record<string, string | undefined> = baseEnv ?? {
     HOME: os.homedir(),
     USER: os.userInfo().username,
-    PATH: "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
+    PATH: defaultSystemPath(),
   };
 
   const scrubLower = new Set(ENV_POLICY.scrub.map((k) => k.toLowerCase()));
@@ -681,6 +682,9 @@ function buildProbeEnv(configDir: string, tmpDir: string, baseEnv?: Record<strin
   }
   env[ENV_POLICY.configDirVar] = path.resolve(configDir);
   env.TMPDIR = path.resolve(tmpDir);
+  env.TMP = env.TMPDIR;
+  env.TEMP = env.TMPDIR;
+  applyLoopbackNoProxy(env);
   delete env[ENV_POLICY.directTransportVar];
   return env;
 }

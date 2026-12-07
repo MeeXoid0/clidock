@@ -2,6 +2,9 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { decodeJwtExpIso } from "../../core/auth_expiry.ts";
+import { defaultSystemPath, resolvePlatformBinaryPath, resolveSpawnCommand } from "../../core/platform.ts";
+import { applyLoopbackNoProxy } from "../../core/proxy_env.ts";
 import type { CapabilityEntry, CapabilityName, ProbeSnapshot, VersionState } from "../claude/adapter.ts";
 
 /**
@@ -83,10 +86,36 @@ export const CODEX_RPC_METHODS = Object.freeze({
 });
 
 export function resolveCodexBinaryPath(projectRoot: string, configuredPath?: string): string {
-  if (configuredPath && configuredPath.trim().length > 0) {
-    return path.resolve(configuredPath.trim());
+  return resolvePlatformBinaryPath(projectRoot, "codex", configuredPath);
+}
+
+/**
+ * Reads the isolated Codex `auth.json` file (read-only) to extract an OAuth token expiration
+ * timestamp when `account/read` does not expose `loginExpiresAt` directly.
+ */
+export function readCodexIsolatedTokenExpiry(configDir: string): string | null {
+  try {
+    const authFile = path.join(path.resolve(configDir), "auth.json");
+    if (!fs.existsSync(authFile)) return null;
+    const raw = JSON.parse(fs.readFileSync(authFile, "utf8")) as Record<string, unknown>;
+    if (typeof raw.expires_at === "string" && Number.isFinite(Date.parse(raw.expires_at))) {
+      return new Date(raw.expires_at).toISOString();
+    }
+    if (typeof raw.expires_at === "number" && raw.expires_at > 1_000_000_000) {
+      const ms = raw.expires_at > 1e12 ? raw.expires_at : raw.expires_at * 1000;
+      return new Date(ms).toISOString();
+    }
+    const tokens = raw.tokens && typeof raw.tokens === "object" ? (raw.tokens as Record<string, unknown>) : null;
+    if (tokens) {
+      for (const field of ["access_token", "id_token", "refresh_token"]) {
+        const expIso = decodeJwtExpIso(typeof tokens[field] === "string" ? String(tokens[field]) : null);
+        if (expIso) return expIso;
+      }
+    }
+    return null;
+  } catch {
+    return null;
   }
-  return path.join(projectRoot, "bin", "codex");
 }
 
 export function validateCodexConfigDir(
@@ -121,11 +150,10 @@ export function buildCodexChildEnv(options: {
   if (!iso.ok) {
     throw new Error(iso.reason);
   }
-  const nodeBinDir = path.dirname(process.execPath);
   const source: Record<string, string | undefined> = options.baseEnv ?? {
     HOME: os.homedir(),
     USER: os.userInfo().username,
-    PATH: `${nodeBinDir}:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin`,
+    PATH: defaultSystemPath(),
   };
   const scrubLower = new Set(CODEX_ENV_POLICY.scrub.map((s) => s.toLowerCase()));
   const env: NodeJS.ProcessEnv = {};
@@ -136,8 +164,9 @@ export function buildCodexChildEnv(options: {
   }
   env[CODEX_ENV_POLICY.configDirVar] = iso.resolved;
   env.TMPDIR = path.resolve(options.tmpDir);
-  env.NO_PROXY = env.NO_PROXY ? `${env.NO_PROXY},127.0.0.1,localhost` : "127.0.0.1,localhost";
-  env.no_proxy = env.NO_PROXY;
+  env.TMP = env.TMPDIR;
+  env.TEMP = env.TMPDIR;
+  applyLoopbackNoProxy(env);
   if (options.explicitApiKey) {
     env.OPENAI_API_KEY = options.explicitApiKey;
   }
@@ -202,7 +231,8 @@ function runProbe(
     let settled = false;
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(binaryPath, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+      const cmd = resolveSpawnCommand(binaryPath, args);
+      child = spawn(cmd.command, cmd.args, { cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     } catch (err) {
       resolve({ stdout: "", stderr: "", exitCode: null, error: err instanceof Error ? err.message : String(err) });
       return;

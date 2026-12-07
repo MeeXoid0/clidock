@@ -17,7 +17,12 @@ import {
   IsolationError,
   sweepTempDirectory,
 } from "./child_env.ts";
+import { hasExpiredQuotaCooldown } from "./core/auth_expiry.ts";
+import { ConcurrencyGate } from "./core/concurrency_gate.ts";
+import { resolveSpawnCommand } from "./core/platform.ts";
+import { normalizeCallerTools } from "./core/schema_normalizer.ts";
 import { TelemetryStore } from "./core/telemetry.ts";
+import { computeCanonicalHash } from "./core/warm_session_pool.ts";
 import {
   createMcpBridgeConfig,
   InProcessMcpBroker,
@@ -30,13 +35,16 @@ import {
   ProcessRunner,
   ProcessTimeoutError,
   type RunnerTransport,
+  type RunningProcess,
 } from "./process_runner.ts";
 import {
   estimateApproximateTokens,
   mapRequestToPrompt,
   PromptMappingError,
+  validateMessages,
   type SystemPromptInput,
 } from "./prompt_mapper.ts";
+import { ClaudeWarmWorkerPool, type PersistentClaudeWorker } from "./providers/claude/warm_transport.ts";
 import { SessionConflictError, SessionStore } from "./session_store.ts";
 import {
   collectMessageFromEvents,
@@ -162,6 +170,7 @@ export interface DockConfig {
   maxBudgetUsd?: number;
   taskBudgetTokens?: number;
   mcpTransport?: "http" | "stdio";
+  claudeWarmPool?: boolean | { enabled?: boolean; maxWorkers?: number; ttlSec?: number };
   transport?: RunnerTransport;
   maxConcurrent?: number;
   maxQueueSize?: number;
@@ -641,12 +650,16 @@ export class ClaudeProviderEngine {
 
   private readonly registry: CapabilityRegistry;
   private readonly runner: RunnerTransport;
+  private readonly warmPool: ClaudeWarmWorkerPool | null;
+  private readonly warmGate: ConcurrencyGate;
+  private readonly claudeWarmPoolEnabled: boolean;
   private readonly mcpBroker: InProcessMcpBroker;
   private readonly authController: AuthController;
   private readonly modelCatalog: ModelCatalog;
   private readonly sessionStore: SessionStore;
 
   private latestQuota: QuotaSnapshot | null = null;
+  private lastCooldownReprobeAtMs: number = 0;
   private initialized: boolean = false;
   private lastHealthStatus: string | null = null;
   private watchTimer: NodeJS.Timeout | null = null;
@@ -725,6 +738,24 @@ export class ClaudeProviderEngine {
         defaultTimeoutMs: this.requestTimeoutMs,
         onWarning: (msg) => this.logger.warn("concurrency_warning", { message: msg }),
       });
+
+    const wpOpt = config.claudeWarmPool;
+    this.claudeWarmPoolEnabled =
+      wpOpt === true || (typeof wpOpt === "object" && wpOpt !== null && wpOpt.enabled === true);
+    this.warmPool = this.claudeWarmPoolEnabled
+      ? new ClaudeWarmWorkerPool({
+          maxWorkers: typeof wpOpt === "object" && wpOpt?.maxWorkers ? wpOpt.maxWorkers : 4,
+          ttlMs: typeof wpOpt === "object" && wpOpt?.ttlSec ? wpOpt.ttlSec * 1000 : 5 * 60 * 1000,
+          defaultTimeoutMs: this.requestTimeoutMs,
+        })
+      : null;
+    this.warmGate = new ConcurrencyGate({
+      maxConcurrent: config.maxConcurrent ?? 2,
+      maxQueueSize: config.maxQueueSize ?? (isCompat ? 16 : 0),
+      queueTimeoutMs: config.queueTimeoutMs ?? 45_000,
+      minRequestGapMs: config.minRequestGapMs ?? 0,
+      onWarning: (msg) => this.logger.warn("concurrency_warning", { message: msg }),
+    });
 
     this.mcpBroker = new InProcessMcpBroker();
 
@@ -898,7 +929,16 @@ export class ClaudeProviderEngine {
     return this.registry.isHealthy();
   }
 
+  private maybeReprobeExpiredCooldown(): void {
+    if (!hasExpiredQuotaCooldown(this.latestQuota)) return;
+    const now = Date.now();
+    if (now - this.lastCooldownReprobeAtMs < 30_000) return;
+    this.lastCooldownReprobeAtMs = now;
+    void this.refreshQuota().catch(() => {});
+  }
+
   public quota(): QuotaSnapshot | null {
+    this.maybeReprobeExpiredCooldown();
     return this.latestQuota ? { ...this.latestQuota } : null;
   }
 
@@ -931,9 +971,11 @@ export class ClaudeProviderEngine {
           }
         };
 
-        const child = spawn(this.binaryPath, args, {
+        const probeCmd = resolveSpawnCommand(this.binaryPath, args);
+        const child = spawn(probeCmd.command, probeCmd.args, {
           cwd: this.workdir,
           env,
+          windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
         });
 
@@ -1601,6 +1643,13 @@ export class ClaudeProviderEngine {
 
     const cleanupPaths: string[] = [];
     let mcpSession: McpBridgeSession | null = null;
+    let warmLease: { release: () => void } | null = null;
+    let warmWorker: PersistentClaudeWorker | null = null;
+    let warmSessionHit = false;
+    let warmConfigHash = "";
+    let validatedWarmMessages: ReturnType<typeof validateMessages>["messages"] = [];
+    let warmWorkerOwnsResources = false;
+    let normalizedSchemaCount = 0;
 
     try {
       const env = buildChildEnv({
@@ -1610,87 +1659,294 @@ export class ClaudeProviderEngine {
         customHeaders: opts.customHeaders,
       });
 
+      const normTools = compiled.tools.length > 0 ? normalizeCallerTools(compiled.tools) : null;
+      const effectiveTools = normTools ? normTools.tools : compiled.tools;
+      normalizedSchemaCount = normTools ? normTools.modifiedCount : 0;
+
+      const canUseWarmPool =
+        this.claudeWarmPoolEnabled &&
+        this.warmPool !== null &&
+        sessionRes.mode === "stateless" &&
+        !compiled.builtinWebTools;
+
       const sysCapOk = this.registry.getCapability("system_prompt_replace").status === "ok";
-      const mapped = mapRequestToPrompt({
-        system: req.system,
-        systemSuffixDirective: compiled.toolChoiceDirective,
-        messages: req.messages,
-        tmpDir: this.tmpDir,
-        mode: sessionRes.promptMode,
-        allowSystemPromptFile: sysCapOk,
-        allowMultimodal: this.allowMultimodalVal,
-        allowAssistantPrefill: this.allowAssistantPrefillVal,
-      });
-      cleanupPaths.push(...mapped.cleanupPaths);
-      if (mapped.assistantPrefillPrefix) {
-        compiled.assistedParams.push("assistant_prefill");
-      }
+      let proc: RunningProcess;
+      let assistantPrefillPrefix: string | undefined;
 
-      if (compiled.tools.length > 0) {
-        if (this.mcpTransport === "http") {
-          mcpSession = await this.mcpBroker.registerTools(compiled.tools);
+      if (canUseWarmPool) {
+        const validated = validateMessages(req.messages, {
+          allowMultimodal: this.allowMultimodalVal,
+          allowAssistantPrefill: this.allowAssistantPrefillVal,
+        });
+        validatedWarmMessages = validated.messages;
+        if (!validated.assistantPrefillPrefix) {
+          warmConfigHash = computeCanonicalHash({
+            model: compiled.model,
+            fallbackModel: compiled.fallbackModel,
+            advisorModel: compiled.advisorModel,
+            system: req.system ?? "",
+            toolChoiceDirective: compiled.toolChoiceDirective ?? "",
+            tools: effectiveTools,
+            thinkingSpec: compiled.thinkingSpec,
+            outputConfigSpec: compiled.outputConfigSpec,
+            fastMode: compiled.fastMode,
+            customHeaders: opts.customHeaders ?? {},
+          });
+
+          warmLease = await this.warmGate.acquire(opts.signal);
+          const warmHit = this.warmPool!.checkoutMatchingPrefix({
+            configHash: warmConfigHash,
+            incomingMessages: validated.messages,
+            allowToolResultDelta: true,
+          });
+
+          if (warmHit) {
+            warmSessionHit = true;
+            warmWorker = warmHit.worker;
+            warmWorkerOwnsResources = true;
+            const deltaMapped = mapRequestToPrompt({
+              system: req.system,
+              systemSuffixDirective: compiled.toolChoiceDirective,
+              messages: warmHit.deltaMessages.map((m) => ({ role: m.role, content: m.blocks })),
+              tmpDir: this.tmpDir,
+              mode: "delta",
+              allowSystemPromptFile: false,
+              allowMultimodal: this.allowMultimodalVal,
+              allowAssistantPrefill: false,
+            });
+            cleanupPaths.push(...deltaMapped.cleanupPaths);
+            this.events.emitEvent("request_start", {
+              requestId,
+              model: compiled.model,
+              stream: compiled.stream,
+              toolCount: effectiveTools.length,
+              webTools: false,
+              sessionMode: "warm_pool_hit",
+            });
+            this.logger.info("request_start", {
+              requestId,
+              model: compiled.model,
+              stream: compiled.stream,
+              toolCount: effectiveTools.length,
+              sessionCache: "hit",
+            });
+            proc = warmWorker.runTurn(deltaMapped.stdinNdjsonLine, {
+              timeoutMs: this.requestTimeoutMs,
+              signal: opts.signal,
+            });
+          } else {
+            const mapped = mapRequestToPrompt({
+              system: req.system,
+              systemSuffixDirective: compiled.toolChoiceDirective,
+              messages: req.messages,
+              tmpDir: this.tmpDir,
+              mode: sessionRes.promptMode,
+              allowSystemPromptFile: sysCapOk,
+              allowMultimodal: this.allowMultimodalVal,
+              allowAssistantPrefill: this.allowAssistantPrefillVal,
+            });
+            cleanupPaths.push(...mapped.cleanupPaths);
+            if (effectiveTools.length > 0) {
+              if (this.mcpTransport === "http") {
+                mcpSession = await this.mcpBroker.registerTools(effectiveTools);
+              } else {
+                mcpSession = createMcpBridgeConfig(effectiveTools, this.tmpDir);
+              }
+              cleanupPaths.push(...mcpSession.cleanupPaths);
+            }
+            const args = compileInvocationArgs({
+              model: compiled.model,
+              fallbackModel: compiled.fallbackModel,
+              advisorModel: compiled.advisorModel,
+              fastMode: compiled.fastMode,
+              maxBudgetUsd: compiled.maxBudgetUsd,
+              taskBudgetTokens: compiled.taskBudgetTokens,
+              builtinWebTools: compiled.builtinWebTools,
+              systemPrompt: mapped.systemPrompt,
+              systemPromptFile: mapped.systemPromptFile,
+              systemPromptSnapshotOff: true,
+              sessionMode: sessionRes.mode,
+              sessionId: sessionRes.sessionId,
+              resumeSessionId: sessionRes.resumeSessionId,
+              resumeSessionAt: sessionRes.resumeSessionAt,
+              mcpConfigPath: mcpSession?.configPath,
+              maxTurns: 1,
+              thinking: compiled.thinkingSpec,
+              outputConfig: compiled.outputConfigSpec,
+              includePartialMessages: this.registry.getCapability("stream_partial_sse").status === "ok",
+            });
+            this.events.emitEvent("request_start", {
+              requestId,
+              model: compiled.model,
+              stream: compiled.stream,
+              toolCount: effectiveTools.length,
+              webTools: false,
+              sessionMode: "warm_pool_miss",
+            });
+            this.logger.info("request_start", {
+              requestId,
+              model: compiled.model,
+              stream: compiled.stream,
+              toolCount: effectiveTools.length,
+              sessionCache: "miss",
+            });
+            const ownedMcp = mcpSession;
+            warmWorker = this.warmPool!.spawnWorker({
+              binaryPath: this.binaryPath,
+              args,
+              cwd: this.workdir,
+              env,
+              cleanupPaths: [...cleanupPaths],
+              aliasMap: ownedMcp?.aliasMap,
+              onDisposeExtra: ownedMcp ? () => ownedMcp.cleanup() : undefined,
+            });
+            warmWorkerOwnsResources = true;
+            proc = warmWorker.runTurn(mapped.stdinNdjsonLine, {
+              timeoutMs: this.requestTimeoutMs,
+              signal: opts.signal,
+            });
+          }
         } else {
-          mcpSession = createMcpBridgeConfig(compiled.tools, this.tmpDir);
+          // Assistant prefill falls back cleanly to standard single-turn spawn
+          const mapped = mapRequestToPrompt({
+            system: req.system,
+            systemSuffixDirective: compiled.toolChoiceDirective,
+            messages: req.messages,
+            tmpDir: this.tmpDir,
+            mode: sessionRes.promptMode,
+            allowSystemPromptFile: sysCapOk,
+            allowMultimodal: this.allowMultimodalVal,
+            allowAssistantPrefill: this.allowAssistantPrefillVal,
+          });
+          cleanupPaths.push(...mapped.cleanupPaths);
+          assistantPrefillPrefix = mapped.assistantPrefillPrefix;
+          if (mapped.assistantPrefillPrefix) compiled.assistedParams.push("assistant_prefill");
+          if (effectiveTools.length > 0) {
+            mcpSession =
+              this.mcpTransport === "http"
+                ? await this.mcpBroker.registerTools(effectiveTools)
+                : createMcpBridgeConfig(effectiveTools, this.tmpDir);
+            cleanupPaths.push(...mcpSession.cleanupPaths);
+          }
+          const args = compileInvocationArgs({
+            model: compiled.model,
+            fallbackModel: compiled.fallbackModel,
+            advisorModel: compiled.advisorModel,
+            fastMode: compiled.fastMode,
+            maxBudgetUsd: compiled.maxBudgetUsd,
+            taskBudgetTokens: compiled.taskBudgetTokens,
+            builtinWebTools: compiled.builtinWebTools,
+            systemPrompt: mapped.systemPrompt,
+            systemPromptFile: mapped.systemPromptFile,
+            systemPromptSnapshotOff: true,
+            sessionMode: sessionRes.mode,
+            sessionId: sessionRes.sessionId,
+            resumeSessionId: sessionRes.resumeSessionId,
+            resumeSessionAt: sessionRes.resumeSessionAt,
+            mcpConfigPath: mcpSession?.configPath,
+            maxTurns: 1,
+            thinking: compiled.thinkingSpec,
+            outputConfig: compiled.outputConfigSpec,
+            includePartialMessages: this.registry.getCapability("stream_partial_sse").status === "ok",
+          });
+          proc = await this.runner.spawnProcess({
+            binaryPath: this.binaryPath,
+            args,
+            cwd: this.workdir,
+            env,
+            stdinPayload: mapped.stdinNdjsonLine,
+            timeoutMs: this.requestTimeoutMs,
+            signal: opts.signal,
+            cleanupPaths,
+          });
+          if (mcpSession) {
+            const s = mcpSession;
+            void proc.exitPromise.finally(() => s.cleanup());
+          }
         }
-        cleanupPaths.push(...mcpSession.cleanupPaths);
-      }
+      } else {
+        const mapped = mapRequestToPrompt({
+          system: req.system,
+          systemSuffixDirective: compiled.toolChoiceDirective,
+          messages: req.messages,
+          tmpDir: this.tmpDir,
+          mode: sessionRes.promptMode,
+          allowSystemPromptFile: sysCapOk,
+          allowMultimodal: this.allowMultimodalVal,
+          allowAssistantPrefill: this.allowAssistantPrefillVal,
+        });
+        cleanupPaths.push(...mapped.cleanupPaths);
+        assistantPrefillPrefix = mapped.assistantPrefillPrefix;
+        if (mapped.assistantPrefillPrefix) {
+          compiled.assistedParams.push("assistant_prefill");
+        }
 
-      const maxTurns = compiled.builtinWebTools ? 6 : 1;
+        if (effectiveTools.length > 0) {
+          if (this.mcpTransport === "http") {
+            mcpSession = await this.mcpBroker.registerTools(effectiveTools);
+          } else {
+            mcpSession = createMcpBridgeConfig(effectiveTools, this.tmpDir);
+          }
+          cleanupPaths.push(...mcpSession.cleanupPaths);
+        }
 
-      const args = compileInvocationArgs({
-        model: compiled.model,
-        fallbackModel: compiled.fallbackModel,
-        advisorModel: compiled.advisorModel,
-        fastMode: compiled.fastMode,
-        maxBudgetUsd: compiled.maxBudgetUsd,
-        taskBudgetTokens: compiled.taskBudgetTokens,
-        builtinWebTools: compiled.builtinWebTools,
-        systemPrompt: mapped.systemPrompt,
-        systemPromptFile: mapped.systemPromptFile,
-        systemPromptSnapshotOff: true,
-        sessionMode: sessionRes.mode,
-        sessionId: sessionRes.sessionId,
-        resumeSessionId: sessionRes.resumeSessionId,
-        resumeSessionAt: sessionRes.resumeSessionAt,
-        mcpConfigPath: mcpSession?.configPath,
-        maxTurns,
-        thinking: compiled.thinkingSpec,
-        outputConfig: compiled.outputConfigSpec,
-        includePartialMessages: this.registry.getCapability("stream_partial_sse").status === "ok",
-      });
+        const maxTurns = compiled.builtinWebTools ? 6 : 1;
 
-      this.events.emitEvent("request_start", {
-        requestId,
-        model: compiled.model,
-        stream: compiled.stream,
-        toolCount: compiled.tools.length,
-        webTools: Boolean(compiled.builtinWebTools),
-        sessionMode: sessionRes.mode,
-      });
-      this.logger.info("request_start", {
-        requestId,
-        model: compiled.model,
-        stream: compiled.stream,
-        toolCount: compiled.tools.length,
-        webTools: Boolean(compiled.builtinWebTools),
-        sessionMode: sessionRes.mode,
-      });
+        const args = compileInvocationArgs({
+          model: compiled.model,
+          fallbackModel: compiled.fallbackModel,
+          advisorModel: compiled.advisorModel,
+          fastMode: compiled.fastMode,
+          maxBudgetUsd: compiled.maxBudgetUsd,
+          taskBudgetTokens: compiled.taskBudgetTokens,
+          builtinWebTools: compiled.builtinWebTools,
+          systemPrompt: mapped.systemPrompt,
+          systemPromptFile: mapped.systemPromptFile,
+          systemPromptSnapshotOff: true,
+          sessionMode: sessionRes.mode,
+          sessionId: sessionRes.sessionId,
+          resumeSessionId: sessionRes.resumeSessionId,
+          resumeSessionAt: sessionRes.resumeSessionAt,
+          mcpConfigPath: mcpSession?.configPath,
+          maxTurns,
+          thinking: compiled.thinkingSpec,
+          outputConfig: compiled.outputConfigSpec,
+          includePartialMessages: this.registry.getCapability("stream_partial_sse").status === "ok",
+        });
 
-      const proc = await this.runner.spawnProcess({
-        binaryPath: this.binaryPath,
-        args,
-        cwd: this.workdir,
-        env,
-        stdinPayload: mapped.stdinNdjsonLine,
-        timeoutMs: this.requestTimeoutMs,
-        signal: opts.signal,
-        cleanupPaths,
-      });
+        this.events.emitEvent("request_start", {
+          requestId,
+          model: compiled.model,
+          stream: compiled.stream,
+          toolCount: effectiveTools.length,
+          webTools: Boolean(compiled.builtinWebTools),
+          sessionMode: sessionRes.mode,
+        });
+        this.logger.info("request_start", {
+          requestId,
+          model: compiled.model,
+          stream: compiled.stream,
+          toolCount: effectiveTools.length,
+          webTools: Boolean(compiled.builtinWebTools),
+          sessionMode: sessionRes.mode,
+        });
 
-      // Ensure in-memory MCP token is cleaned up when process exits
-      if (mcpSession) {
-        const s = mcpSession;
-        void proc.exitPromise.finally(() => s.cleanup());
+        proc = await this.runner.spawnProcess({
+          binaryPath: this.binaryPath,
+          args,
+          cwd: this.workdir,
+          env,
+          stdinPayload: mapped.stdinNdjsonLine,
+          timeoutMs: this.requestTimeoutMs,
+          signal: opts.signal,
+          cleanupPaths,
+        });
+
+        // Ensure in-memory MCP token is cleaned up when process exits
+        if (mcpSession) {
+          const s = mcpSession;
+          void proc.exitPromise.finally(() => s.cleanup());
+        }
       }
 
       const translation = translateCliStream({
@@ -1699,9 +1955,9 @@ export class ClaudeProviderEngine {
         exitPromise: proc.exitPromise,
         requestedModel: compiled.model,
         allowThinkingBlocks: compiled.allowThinkingBlocks,
-        aliasMap: mcpSession?.aliasMap,
+        aliasMap: mcpSession?.aliasMap ?? warmWorker?.aliasMap,
         builtinWebTools: compiled.builtinWebTools,
-        assistantPrefillPrefix: mapped.assistantPrefillPrefix,
+        assistantPrefillPrefix,
         pingIntervalMs: this.ssePingIntervalMs,
         onHaltToolUse: () => proc.terminate("tool_use_message_stop"),
         onRuntimeDrift: (capability: CapabilityName, reason: string) => {
@@ -1722,6 +1978,12 @@ export class ClaudeProviderEngine {
         firstResult = await iter.next();
       } catch (err) {
         proc.terminate("priming_error");
+        if (warmWorker && this.warmPool) {
+          this.warmPool.releaseAndDispose(warmWorker);
+          warmWorker = null;
+        }
+        warmLease?.release();
+        warmLease = null;
         sessionRes.release();
         const norm = normalizeDockError(err);
         if (this.hooks?.onError) {
@@ -1736,22 +1998,39 @@ export class ClaudeProviderEngine {
         throw norm;
       }
 
-      const headers = this.buildBaseResponseHeaders(
-        compiled.ignoredParams,
-        compiled.assistedParams,
-        translation.getMetadata().filteredThinking,
-      );
+      const headers: Record<string, string> = {
+        ...this.buildBaseResponseHeaders(
+          compiled.ignoredParams,
+          compiled.assistedParams,
+          translation.getMetadata().filteredThinking,
+        ),
+        ...(warmWorker ? { "X-CliDock-Session": warmSessionHit ? "hit" : "miss" } : {}),
+        ...(normalizedSchemaCount > 0 ? { "X-CliDock-Normalized-Schemas": String(normalizedSchemaCount) } : {}),
+      };
 
       const engineSelf = this;
+      const activeWarmWorker = warmWorker;
+      const activeWarmLease = warmLease;
       async function* wrappedStream(): AsyncGenerator<AnthropicSseEvent, void, void> {
         let completedOk = false;
+        let streamedAssistantText = "";
+        const captureText = (ev: AnthropicSseEvent): void => {
+          if (ev.event === "content_block_delta") {
+            const delta = ev.data.delta as Record<string, unknown> | undefined;
+            if (delta?.type === "text_delta" && typeof delta.text === "string") {
+              streamedAssistantText += delta.text;
+            }
+          }
+        };
         try {
           if (!firstResult.done) {
+            captureText(firstResult.value);
             yield firstResult.value;
           }
           while (true) {
             const next = await iter.next();
             if (next.done) break;
+            captureText(next.value);
             yield next.value;
           }
           completedOk = true;
@@ -1772,8 +2051,21 @@ export class ClaudeProviderEngine {
           } catch {
             // ignore iterator close error
           }
-          sessionRes.release();
           const meta = translation.getMetadata();
+          if (activeWarmWorker && engineSelf.warmPool) {
+            if (completedOk && meta.stopReason === "end_turn" && activeWarmWorker.isReusable()) {
+              engineSelf.warmPool.checkin({
+                worker: activeWarmWorker,
+                configHash: warmConfigHash,
+                requestMessages: validatedWarmMessages,
+                assistantText: streamedAssistantText,
+              });
+            } else {
+              engineSelf.warmPool.releaseAndDispose(activeWarmWorker);
+            }
+          }
+          activeWarmLease?.release();
+          sessionRes.release();
           const durationMs = Date.now() - startedAt;
           if (completedOk && engineSelf.hooks?.onResponse) {
             await engineSelf.hooks.onResponse({
@@ -1806,8 +2098,12 @@ export class ClaudeProviderEngine {
         requestId,
       };
     } catch (err) {
+      if (warmWorker && this.warmPool) {
+        this.warmPool.releaseAndDispose(warmWorker);
+      }
+      warmLease?.release();
       sessionRes.release();
-      if (mcpSession) mcpSession.cleanup();
+      if (!warmWorkerOwnsResources && mcpSession) mcpSession.cleanup();
       throw normalizeDockError(err);
     }
   }
@@ -1834,6 +2130,8 @@ export class ClaudeProviderEngine {
       clearInterval(this.gcTimer);
       this.gcTimer = null;
     }
+    this.warmGate.rejectQueued("Claude engine closing");
+    this.warmPool?.clearAll();
     await this.runner.drainAll(3000);
     await this.mcpBroker.close();
   }

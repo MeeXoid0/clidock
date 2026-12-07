@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import type { Readable, Writable } from "node:stream";
+import { childSpawnDefaults, killProcessTree, resolveSpawnCommand } from "./core/platform.ts";
 
 export class ConcurrencyLimitError extends Error {
   public readonly statusCode: number = 429;
@@ -85,16 +86,7 @@ function unlinkQuietly(filePaths: readonly string[]): void {
 }
 
 function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
-  if (!pid || pid <= 0) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // already exited
-    }
-  }
+  killProcessTree(pid, signal);
 }
 
 export class ProcessRunner implements RunnerTransport {
@@ -298,10 +290,11 @@ export class ProcessRunner implements RunnerTransport {
 
     let child: ChildProcessByStdio<Writable, Readable, Readable>;
     try {
-      child = spawn(options.binaryPath, options.args, {
+      const cmd = resolveSpawnCommand(options.binaryPath, options.args);
+      child = spawn(cmd.command, cmd.args, {
         cwd: options.cwd,
         env: options.env,
-        detached: true,
+        ...childSpawnDefaults(true),
         stdio: ["pipe", "pipe", "pipe"],
       });
     } catch (err) {

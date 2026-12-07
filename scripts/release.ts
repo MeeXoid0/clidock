@@ -59,10 +59,14 @@ export function buildReleaseTarball(tag: string, outDir: string): { tarballPath:
       "scripts",
       "bin/clidock.mjs",
       "clidock",
+      "clidock.cmd",
       "install.sh",
+      "install.ps1",
       "package.json",
       "tsconfig.json",
       "README.md",
+      "README.zh-CN.md",
+      "CHANGELOG.md",
       "CLIDOCK_PROVIDER_PROFILE_GUIDE.md",
       "LICENSE",
       "test/unit",
@@ -77,9 +81,11 @@ export function buildReleaseTarball(tag: string, outDir: string): { tarballPath:
       fs.cpSync(src, dst, { recursive: true });
     }
 
-    for (const execRel of ["clidock", "bin/clidock.mjs", "install.sh", "scripts/pin-claude.sh"]) {
-      const p = path.join(bundleDir, execRel);
-      if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+    if (process.platform !== "win32") {
+      for (const execRel of ["clidock", "bin/clidock.mjs", "install.sh", "scripts/pin-claude.sh"]) {
+        const p = path.join(bundleDir, execRel);
+        if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+      }
     }
 
     fs.mkdirSync(outDir, { recursive: true });

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import type { AuthStatusResult } from "../auth_controller.ts";
+import { computeLoginExpiryInfo } from "../core/auth_expiry.ts";
 import type { RequestLogEntry, TelemetryStore } from "../core/telemetry.ts";
 import type { CliDock, HttpListenInfo, ProviderId } from "../core/types.ts";
 import { CLIDOCK_VERSION } from "../core/version.ts";
@@ -34,6 +35,7 @@ export interface InteractiveTuiOptions {
   enableColor?: boolean;
   canAutoOpenBrowser?: boolean;
   onUpdateBinaries?: (checkOnly: boolean) => Promise<string>;
+  onReloadConfig?: () => Promise<string>;
   onShutdown: () => Promise<void>;
 }
 
@@ -102,6 +104,12 @@ const COMMAND_SPECS: readonly CommandSpec[] = [
     aliases: ["upgrade"],
     argHint: "[--check]",
     description: "Check or download latest Claude, Codex & Antigravity CLI binaries",
+  },
+  {
+    command: "/reload",
+    aliases: ["config"],
+    argHint: "",
+    description: "Hot-reload ~/.clidock/config.json failover chains, model aliases & limits",
   },
   {
     command: "/live",
@@ -612,8 +620,14 @@ export class CliDockInteractiveSession {
       const url = padVisibleEnd(`${p.listen.url}/v1`, 24);
       const ver = padVisibleEnd(p.binaryVersion ? `v${p.binaryVersion}` : "absent", 8);
       const st = this.authCache.get(p.id);
+      const exp = st?.loggedIn ? computeLoginExpiryInfo(st.loginExpiresAt) : null;
+      const expNote = exp?.warningText
+        ? exp.expired
+          ? ` ${c.red}⚠ ${exp.warningText}${c.reset}`
+          : ` ${c.yellow}⚠ ${exp.warningText}${c.reset}`
+        : "";
       const badge = st?.loggedIn
-        ? `${c.green}● signed in${c.reset}${st.subscriptionType ? ` ${c.dim}(${st.subscriptionType})${c.reset}` : ""}`
+        ? `${c.green}● signed in${c.reset}${st.subscriptionType ? ` ${c.dim}(${st.subscriptionType})${c.reset}` : ""}${expNote}`
         : `${c.yellow}○ signed out${c.reset} ${c.gray}(/login ${p.id})${c.reset}`;
       serviceRows.push(
         `${c.bold}${name}${c.reset} ${c.cyan}${url}${c.reset} ${c.gray}${ver}${c.reset} ${badge}`,
@@ -908,12 +922,17 @@ export class CliDockInteractiveSession {
               `  ${c.gray}Complete sign-in in your browser (or paste auth code + Enter · Esc / Ctrl+C to cancel)…${c.reset}\n`,
             );
           }
-          const allowOpen = this.opts.canAutoOpenBrowser ?? process.platform === "darwin";
+          const allowOpen = this.opts.canAutoOpenBrowser ?? (process.platform === "darwin" || process.platform === "win32");
           if (targetProv.id === "codex" && !deviceAuth && allowOpen && url.startsWith("https://")) {
             const cleanUrl = url.split(/\s+/)[0];
-            const openBin = process.platform === "darwin" ? "/usr/bin/open" : "xdg-open";
             try {
-              const opener = spawn(openBin, [cleanUrl], { stdio: "ignore", detached: true });
+              const opener =
+                process.platform === "win32"
+                  ? spawn("cmd.exe", ["/c", "start", "", cleanUrl], { stdio: "ignore", windowsHide: true })
+                  : spawn(process.platform === "darwin" ? "/usr/bin/open" : "xdg-open", [cleanUrl], {
+                      stdio: "ignore",
+                      detached: true,
+                    });
               opener.on("error", () => {});
               opener.unref();
             } catch {
@@ -956,6 +975,14 @@ export class CliDockInteractiveSession {
           ? `${c.green}✓ Signed out of isolated ${providerDisplayName(targetProv.id)} session.${c.reset}`
           : `${c.red}Logout reported an issue for ${targetProv.id}.${c.reset}`,
       };
+    }
+
+    if (cmd === "/reload" || cmd === "/config") {
+      if (!this.opts.onReloadConfig) {
+        return { output: `${c.yellow}Hot-reload callback not configured.${c.reset}` };
+      }
+      const msg = await this.opts.onReloadConfig();
+      return { output: `${c.green}✓ ${msg}${c.reset}` };
     }
 
     if (cmd === "/update" || cmd === "/upgrade") {

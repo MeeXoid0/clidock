@@ -15,13 +15,14 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22.18.0"
       - name: Ensure git tag matches package.json version
+        shell: bash
         run: |
           PKG_VER="v$(node -p 'require("./package.json").version')"
           if [[ "$PKG_VER" != "${GITHUB_REF_NAME}" ]]; then
@@ -41,12 +42,15 @@ jobs:
         with:
           node-version: "22.18.0"
 
-      - name: Stamp repository slug into release install.sh & build verified bundle
+      - name: Stamp repository slug into release installers & build verified bundle
         run: |
           sed -i.bak 's|CLIDOCK_REPO="${CLIDOCK_REPO:-MeeXoid0/clidock}"|CLIDOCK_REPO="${CLIDOCK_REPO:-'"${GITHUB_REPOSITORY}"'}"|g' install.sh
           rm -f install.sh.bak
+          sed -i.bak 's|"MeeXoid0/clidock"|"'"${GITHUB_REPOSITORY}"'"|g' install.ps1
+          rm -f install.ps1.bak
           node scripts/release.ts --pack "${GITHUB_REF_NAME}" --out-dir dist
           cp install.sh dist/install.sh
+          cp install.ps1 dist/install.ps1
           chmod 0755 dist/install.sh
           cat dist/SHA256SUMS
 
@@ -62,6 +66,7 @@ jobs:
             "dist/clidock-${GITHUB_REF_NAME}.tar.gz" \
             "dist/SHA256SUMS" \
             "dist/install.sh" \
+            "dist/install.ps1" \
             --title "CliDock ${GITHUB_REF_NAME}" \
             --generate-notes \
             "${PRERELEASE_FLAG[@]}"
